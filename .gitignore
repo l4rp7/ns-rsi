@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.ipynb_checkpoints/
+*.pt
+*.bin
+*.safetensors
+*.gguf
+*_receipt.json
+.DS_Store

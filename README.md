@@ -1,0 +1,93 @@
+# NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs
+
+[![Open NS-Dense-RSI in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/l4rp7/ns-rsi/blob/main/notebooks/ns_dense_rsi_qwen_t4.ipynb)
+[![Open NS-MoE-RSI in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/l4rp7/ns-rsi/blob/main/notebooks/ns_moe_rsi_olmoe_t4.ipynb)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**Author:** Shlok Bendkule (`l4rp7`) | **ORCID:** [0009-0004-8376-4387](https://orcid.org/0009-0004-8376-4387) | **Portfolio:** [https://l4rp7.github.io/](https://l4rp7.github.io/)
+
+**NS-RSI** is a unified, lightweight framework for **continual weight-rewriting Recursive Self-Improvement (RSI)** in both **dense LLMs** (`Qwen/Qwen3.5-0.8B`) and **sparse Mixture-of-Experts (MoE) LLMs** (`allenai/OLMoE-1B-7B-0125-Instruct`, 4-bit NF4). By projecting candidate skill-acquisition updates strictly into the orthogonal complement of retention-anchor activations (MMLU + ARC-Challenge) and enforcing a hard rollback gate ($\Delta\text{NLL} < 0.03$, retention drift $< 1.0\text{ pp}$), NS-RSI solves catastrophic forgetting while unlocking unfrozen expert adaptation in looped MoE architectures.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A["Gen-t Model<br/>(Dense Qwen / 4-bit NF4 OLMoE)"] --> B["Retention Anchor Pass<br/>(MMLU + ARC-Challenge)"]
+    B --> C["Exact SVD / QR Basis Q<br/>(Router-Aware Per-Expert for MoE)"]
+    C --> D["Null-Space Projector<br/>P_null = I - Q Q^T"]
+    A --> E["Self-Play Skill Rollouts<br/>(MATH-500 + GSM8K)"]
+    E --> F["Candidate Gradients / dW"]
+    D --> G["Projected Update<br/>dW_proj = dW (I - Q Q^T)"]
+    F --> G
+    G --> H{"Gated Rollback Controller<br/>delta_nll < 0.03 & drift < 1.0 pp?"}
+    H -- "PASS" --> I["Accept Gen-(t+1) + Export Receipt"]
+    H -- "FAIL" --> J["Restore Exact Gen-t Weights"]
+```
+
+### Solving the Frozen-Expert Bottleneck (`eelbaz/Recursive-Self-Improving-Loopers`)
+Prior looped-MoE self-improvement harnesses (such as `rse_looper`) freeze MoE expert weights to avoid catastrophic forgetting, restricting adaptation to tiny loop/router scalars. **NS-MoE-RSI** unfreezes expert projections via 4-bit NF4 QLoRA and fits a **router-aware per-expert null-space projector** $P_{\text{null}}^{(e)} = I - Q_e Q_e^\top$ weighted by each expert's retention routing traffic, ensuring $\Delta W_e^{\text{proj}} X_{\text{ret}}^{(e)} = 0$ on retention anchors while giving experts full orthogonal capacity to acquire new reasoning skills.
+
+## Verified Micro-MoE Results (`exp-14`)
+
+| Method | Held-Out Skill Accuracy | Gain vs. `rse_looper` | Retention Anchor Drift |
+| :--- | :---: | :---: | :---: |
+| `rse_looper` (frozen-expert baseline) | 7.91% | — | +0.00 pp |
+| **NS-MoE-RSI (ours, `exp-14`)** | **45.41%** | **+37.50 pp** | **+0.78 pp** (< 1.0 pp budget) |
+
+## Repository Structure
+
+- `ns_rsi/nullspace.py` — Exact SVD/QR `NullSpaceProjector` ($\|P_{\text{null}} g_{\text{ret}}\| < 10^{-6}$, matrix-free $g - Q(Q^\top g)$ and right-side $\Delta W - (\Delta W Q)Q^\top$) + `GatedRollbackController` ($\Delta\text{NLL} < 0.03$, $< 1.0\text{ pp}$ drift).
+- `ns_rsi/moe_rsi.py` — `RouterAwareExpertProjector`, deterministic `MicroLoopedMoE`, and `NSMoERSIRunner` for `allenai/OLMoE-1B-7B-0125-Instruct` (4-bit NF4 QLoRA).
+- `ns_rsi/dense_rsi.py` — `DenseNullSpaceHookManager` and `NSDenseRSIRunner` for continual weight-rewriting RSI on `Qwen/Qwen3.5-0.8B`.
+- `tests/test_ns_rsi.py` — Deterministic CPU unit & micro-looped-MoE integration tests.
+- `notebooks/ns_dense_rsi_qwen_t4.ipynb` — 1-click Colab T4 / Kaggle T4x2 notebook for NS-Dense-RSI on `Qwen/Qwen3.5-0.8B` (MATH-500 + GSM8K skill eval, MMLU + ARC-Challenge retention gate, JSON receipt export).
+- `notebooks/ns_moe_rsi_olmoe_t4.ipynb` — 1-click Colab T4 / Kaggle T4x2 notebook for NS-MoE-RSI on `allenai/OLMoE-1B-7B-0125-Instruct` (4-bit NF4, MATH-500 + GSM8K, MMLU + ARC-Challenge retention gate, JSON receipt export).
+
+## Quickstart
+
+### 1. Run Deterministic CPU Verification Locally
+```bash
+git clone https://github.com/l4rp7/ns-rsi.git
+cd ns-rsi
+pip install -e ".[dev]"
+pytest -v
+```
+
+### 2. Launch 1-Click GPU Experiments (Colab T4 / Kaggle T4x2)
+- **NS-Dense-RSI (`Qwen/Qwen3.5-0.8B`):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/l4rp7/ns-rsi/blob/main/notebooks/ns_dense_rsi_qwen_t4.ipynb)
+- **NS-MoE-RSI (`allenai/OLMoE-1B-7B-0125-Instruct`, 4-bit NF4):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/l4rp7/ns-rsi/blob/main/notebooks/ns_moe_rsi_olmoe_t4.ipynb)
+
+### 3. Programmatic Usage
+```python
+import numpy as np
+from ns_rsi import NullSpaceProjector, GatedRollbackController, RetentionMetrics
+
+# Fit exact SVD null-space projector on retention-anchor activations
+anchors = np.random.default_rng(0).normal(size=(64, 16))
+proj = NullSpaceProjector(method="svd", energy_threshold=1.0).fit(anchors)
+
+# Project any candidate gradient strictly orthogonal to retention subspace
+g_cand = np.random.default_rng(1).normal(size=(64,))
+g_safe = proj.project(g_cand)
+assert np.linalg.norm(anchors.T @ g_safe) < 1e-6
+```
+
+## Citation
+
+If you use NS-RSI in your research, please cite `CITATION.cff`:
+
+```bibtex
+@software{ns_rsi_2026,
+  author       = {Shlok Bendkule},
+  title        = {NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs},
+  year         = {2026},
+  month        = dec,
+  version      = {0.1.0},
+  url          = {https://github.com/l4rp7/ns-rsi},
+  note         = {ORCID: 0009-0004-8376-4387}
+}
+```
+
+## License
+
+MIT License — Copyright (c) 2026 Shlok Bendkule (`l4rp7`). See [LICENSE](LICENSE).

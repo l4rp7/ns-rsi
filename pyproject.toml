@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ns-rsi"
+version = "0.1.0"
+description = "Null-Space Recursive Self-Improvement (NS-RSI) for Dense and Sparse MoE LLMs"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Shlok Bendkule (l4rp7)"}
+]
+keywords = [
+    "recursive-self-improvement",
+    "null-space-projection",
+    "continual-learning",
+    "mixture-of-experts",
+    "llm",
+    "olmoe",
+    "qwen",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.2",
+    "transformers>=4.46",
+    "peft>=0.13",
+    "accelerate>=0.34",
+    "bitsandbytes>=0.44",
+    "datasets>=2.20",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://l4rp7.github.io/"
+Repository = "https://github.com/l4rp7/ns-rsi"
+
+[tool.setuptools.packages.find]
+include = ["ns_rsi*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
