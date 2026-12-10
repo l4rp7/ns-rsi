@@ -101,7 +101,8 @@ class BenchmarkConfig:
     k_samples: int = 4
     temperature: float = 0.7
     top_p: float = 0.95
-    max_new_tokens: int = 192
+    max_new_tokens: int = 128
+    gen_batch_size: int = 8
     max_seq_len: int = 512
 
     # LoRA & optimization (fp16 frozen base + fp32 LoRA adapters)
@@ -1605,6 +1606,100 @@ def sample_k_completions_with_entropy(
 
 
 @torch.no_grad()
+def sample_batch_completions_with_entropy(
+    model: nn.Module,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    k: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    device: torch.device,
+    is_synthetic: bool,
+    batch_size: int = 8,
+) -> List[Tuple[List[List[int]], List[str], float]]:
+    """Batched left-padded K-completion sampling (4-6x faster on T4 than 1-by-1)."""
+    if is_synthetic or len(prompts) <= 1 or batch_size <= 1:
+        return [
+            sample_k_completions_with_entropy(
+                model=model,
+                tokenizer=tokenizer,
+                prompt=pr,
+                k=k,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                device=device,
+                is_synthetic=is_synthetic,
+            )
+            for pr in prompts
+        ]
+
+    model.eval()
+    orig_padding_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    results: List[Tuple[List[List[int]], List[str], float]] = []
+    try:
+        for start in range(0, len(prompts), batch_size):
+            chunk = list(prompts[start : start + batch_size])
+            enc = tokenizer(
+                chunk,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=384,
+            ).to(device)
+            prompt_padded_len = enc["input_ids"].shape[1]
+
+            gen_out = model.generate(
+                input_ids=enc["input_ids"],
+                attention_mask=enc["attention_mask"],
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=temperature,
+                top_p=top_p,
+                num_return_sequences=k,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                use_cache=True,
+                return_dict_in_generate=True,
+                output_scores=True,
+            )
+
+            # Compute per-sequence mean Shannon entropy across generated steps
+            n_seq = gen_out.sequences.shape[0]
+            seq_ent_acc = np.zeros(n_seq, dtype=np.float64)
+            n_steps = len(gen_out.scores)
+            for step_logits in gen_out.scores:
+                lp = F.log_softmax(step_logits.float(), dim=-1)
+                p_dist = torch.exp(lp)
+                ent_vec = -(p_dist * lp).sum(dim=-1).detach().cpu().numpy()
+                seq_ent_acc += ent_vec
+            if n_steps > 0:
+                seq_ent_acc /= float(n_steps)
+
+            for p_idx in range(len(chunk)):
+                comp_id_lists: List[List[int]] = []
+                comp_texts: List[str] = []
+                ent_slice: List[float] = []
+                for s_idx in range(k):
+                    row = p_idx * k + s_idx
+                    seq = gen_out.sequences[row, prompt_padded_len:].tolist()
+                    if tokenizer.eos_token_id in seq:
+                        seq = seq[: seq.index(tokenizer.eos_token_id) + 1]
+                    comp_id_lists.append(seq)
+                    comp_texts.append(tokenizer.decode(seq, skip_special_tokens=True))
+                    ent_slice.append(float(seq_ent_acc[row]))
+                results.append((comp_id_lists, comp_texts, float(np.mean(ent_slice)) if ent_slice else 0.0))
+    finally:
+        tokenizer.padding_side = orig_padding_side
+    return results
+
+
+@torch.no_grad()
 def evaluate_retention_mcq(
     model: nn.Module,
     tokenizer: Any,
@@ -1674,18 +1769,20 @@ def evaluate_heldout_skill(
     for tier, probs in sorted(problems_by_tier.items()):
         p1_list: List[float] = []
         p4_list: List[float] = []
-        for prob in probs:
-            _, comp_texts, mean_ent = sample_k_completions_with_entropy(
-                model=model,
-                tokenizer=tokenizer,
-                prompt=prob.prompt,
-                k=cfg.k_samples,
-                max_new_tokens=cfg.max_new_tokens,
-                temperature=cfg.temperature,
-                top_p=cfg.top_p,
-                device=device,
-                is_synthetic=cfg.dry_run_cpu,
-            )
+        t_tier = time.perf_counter()
+        sampled = sample_batch_completions_with_entropy(
+            model=model,
+            tokenizer=tokenizer,
+            prompts=[pr.prompt for pr in probs],
+            k=cfg.k_samples,
+            max_new_tokens=cfg.max_new_tokens,
+            temperature=cfg.temperature,
+            top_p=cfg.top_p,
+            device=device,
+            is_synthetic=cfg.dry_run_cpu,
+            batch_size=cfg.gen_batch_size,
+        )
+        for prob, (_, comp_texts, mean_ent) in zip(probs, sampled):
             all_ent.append(mean_ent)
             valid_canon = set()
             c_pass = 0
@@ -1915,6 +2012,7 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
     verifier_audit = self_test_real_curriculum_and_verifier()
 
     # 2. Build paired unlabeled problem streams & strictly disjoint retention splits
+    print("[1/4] Building curriculum & loading disjoint retention splits...", flush=True)
     train_pool_by_tier, heldout_skill_by_tier = build_curriculum_streams(cfg)
     retention_anchors, retention_eval = load_retention_splits(cfg)
 
@@ -1925,7 +2023,9 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
     )
 
     # 3. Initialize base model once and snapshot exact Gen-0 trainable state
+    print(f"[2/4] Loading model {cfg.model_id} (dry_run_cpu={cfg.dry_run_cpu})...", flush=True)
     model, tokenizer, device = load_model_and_tokenizer(cfg)
+    print(f"[3/4] Running Gen-0 baseline eval ({len(retention_eval)} MCQ + {len(all_eval_flat)} skill x {cfg.k_samples} samples)...", flush=True)
     gen0_trainable_state = snapshot_trainable_params(model)
     anchor_batches = build_anchor_batches(tokenizer, retention_anchors, cfg.max_seq_len)
     anchor_input_only = [inp for inp, _ in anchor_batches]
@@ -2079,19 +2179,21 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
             verified_examples: List[Tuple[List[int], List[int]]] = []
             verified_meta: List[Tuple[str, str, float, Tuple[List[int], List[int]]]] = []
             gen_pass_rates: List[float] = []
-            for prob in gen_problems:
+            print(f"  [Gen {gen} | T{active_tier}] Sampling {len(gen_problems)}x{cfg.k_samples} traces...", flush=True)
+            batch_sampled = sample_batch_completions_with_entropy(
+                model=model,
+                tokenizer=tokenizer,
+                prompts=[pr.prompt for pr in gen_problems],
+                k=cfg.k_samples,
+                max_new_tokens=cfg.max_new_tokens,
+                temperature=cfg.temperature,
+                top_p=cfg.top_p,
+                device=device,
+                is_synthetic=cfg.dry_run_cpu,
+                batch_size=cfg.gen_batch_size,
+            )
+            for prob, (comp_id_lists, comp_texts, _) in zip(gen_problems, batch_sampled):
                 p_ids = tokenizer.encode(prob.prompt, add_special_tokens=False)
-                comp_id_lists, comp_texts, _ = sample_k_completions_with_entropy(
-                    model=model,
-                    tokenizer=tokenizer,
-                    prompt=prob.prompt,
-                    k=cfg.k_samples,
-                    max_new_tokens=cfg.max_new_tokens,
-                    temperature=cfg.temperature,
-                    top_p=cfg.top_p,
-                    device=device,
-                    is_synthetic=cfg.dry_run_cpu,
-                )
                 seen_canon = set()
                 c_pass = 0
                 prob_kept: List[Tuple[str, Tuple[List[int], List[int]]]] = []
@@ -2377,6 +2479,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> BenchmarkConfig:
     p.add_argument("--retention-anchor-size", type=int, default=24)
     p.add_argument("--retention-eval-size", type=int, default=32)
     p.add_argument("--k-samples", type=int, default=4)
+    p.add_argument("--max-new-tokens", type=int, default=128)
+    p.add_argument("--gen-batch-size", type=int, default=8)
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--learning-rate", type=float, default=1.5e-4)
@@ -2404,6 +2508,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> BenchmarkConfig:
         retention_anchor_size=args.retention_anchor_size,
         retention_eval_size=args.retention_eval_size,
         k_samples=args.k_samples,
+        max_new_tokens=args.max_new_tokens,
+        gen_batch_size=args.gen_batch_size,
         temperature=args.temperature,
         grad_accum=args.grad_accum,
         learning_rate=args.learning_rate,
@@ -2432,6 +2538,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> BenchmarkConfig:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(line_buffering=True)
     cfg = parse_args()
     run_benchmark(cfg)
 
