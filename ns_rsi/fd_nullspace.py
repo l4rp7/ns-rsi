@@ -20,6 +20,7 @@ Author: Shlok Bendkule (l4rp7) | ORCID: 0009-0004-8376-4387
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -649,7 +650,7 @@ class FrequentDirectionsHookManager:
         model.eval()
         with torch.no_grad():
             for batch in batches:
-                if isinstance(batch, dict):
+                if isinstance(batch, Mapping):
                     model(**batch)
                 else:
                     model(batch)

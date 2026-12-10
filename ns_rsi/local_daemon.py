@@ -618,7 +618,7 @@ class HFLoRABackend(BaseLocalBackend):
             self.model.set_adapter("live")
             self.model.eval()
             anchor_batches = [
-                self.tokenizer(t, return_tensors="pt", truncation=True, max_length=256).to(self.device)
+                dict(self.tokenizer(t, return_tensors="pt", truncation=True, max_length=256).to(self.device))
                 for t in self._anchor_prompts
             ]
             self.fd_hooks.fold_from_model(
