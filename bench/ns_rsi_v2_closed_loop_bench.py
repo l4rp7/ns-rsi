@@ -101,7 +101,7 @@ class BenchmarkConfig:
     k_samples: int = 4
     temperature: float = 0.7
     top_p: float = 0.95
-    max_new_tokens: int = 128
+    max_new_tokens: int = 192
     gen_batch_size: int = 8
     max_seq_len: int = 512
 
@@ -1515,6 +1515,31 @@ def load_model_and_tokenizer(cfg: BenchmarkConfig) -> Tuple[nn.Module, Any, torc
     return model, tok, device
 
 
+def format_prompt_for_model(
+    tokenizer: Any,
+    prompt: str,
+    is_synthetic: bool,
+    *,
+    system_prompt: str = "You are a concise, accurate coding and math assistant.",
+) -> str:
+    """Apply HF Instruct chat template when available so Instruct models (e.g., Qwen2.5) perform at full baseline."""
+    if is_synthetic:
+        return prompt
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        try:
+            return tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        except Exception:
+            return prompt
+    return prompt
+
+
 @torch.no_grad()
 def sample_k_completions_with_entropy(
     model: nn.Module,
@@ -1529,7 +1554,8 @@ def sample_k_completions_with_entropy(
 ) -> Tuple[List[List[int]], List[str], float]:
     """Sample K completions from the model and measure mean next-token Shannon entropy."""
     model.eval()
-    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    formatted_prompt = format_prompt_for_model(tokenizer, prompt, is_synthetic)
+    prompt_ids = tokenizer.encode(formatted_prompt, add_special_tokens=False)
     inp = torch.tensor([prompt_ids], dtype=torch.long, device=device)
 
     if is_synthetic:
@@ -1590,7 +1616,8 @@ def sample_k_completions_with_entropy(
     for step_logits in gen_out.scores:
         lp = F.log_softmax(step_logits.float(), dim=-1)
         p = torch.exp(lp)
-        entropies.append(float(-(p * lp).sum(dim=-1).mean().item()))
+        safe_plp = torch.where(p > 0.0, p * lp, torch.zeros_like(lp))
+        entropies.append(float(-safe_plp.sum(dim=-1).mean().item()))
 
     prompt_len = inp.shape[1]
     comp_id_lists = []
@@ -1644,7 +1671,7 @@ def sample_batch_completions_with_entropy(
     results: List[Tuple[List[List[int]], List[str], float]] = []
     try:
         for start in range(0, len(prompts), batch_size):
-            chunk = list(prompts[start : start + batch_size])
+            chunk = [format_prompt_for_model(tokenizer, pr, is_synthetic) for pr in prompts[start : start + batch_size]]
             enc = tokenizer(
                 chunk,
                 return_tensors="pt",
@@ -1676,7 +1703,8 @@ def sample_batch_completions_with_entropy(
             for step_logits in gen_out.scores:
                 lp = F.log_softmax(step_logits.float(), dim=-1)
                 p_dist = torch.exp(lp)
-                ent_vec = -(p_dist * lp).sum(dim=-1).detach().cpu().numpy()
+                safe_plp = torch.where(p_dist > 0.0, p_dist * lp, torch.zeros_like(lp))
+                ent_vec = -safe_plp.sum(dim=-1).detach().cpu().numpy()
                 seq_ent_acc += ent_vec
             if n_steps > 0:
                 seq_ent_acc /= float(n_steps)
@@ -1713,8 +1741,15 @@ def evaluate_retention_mcq(
     total_tokens = 0
     correct = 0
 
+    is_synth_tok = isinstance(tokenizer, SyntheticCharTokenizer)
     for item in items:
-        p_ids = tokenizer.encode(item.prompt, add_special_tokens=False)
+        fmt_p = format_prompt_for_model(
+            tokenizer,
+            item.prompt,
+            is_synth_tok,
+            system_prompt="Answer the multiple-choice question directly with the exact correct option.",
+        )
+        p_ids = tokenizer.encode(fmt_p, add_special_tokens=False)
         choice_scores: List[float] = []
         for c_idx, choice_text in enumerate(item.choices):
             c_ids = tokenizer.encode(" " + choice_text, add_special_tokens=False)
@@ -1819,8 +1854,15 @@ def build_anchor_batches(
 ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
     """Build (input_ids, labels) tensors from strictly disjoint retention anchors."""
     batches: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    is_synth_tok = isinstance(tokenizer, SyntheticCharTokenizer)
     for item in anchors:
-        p_ids = tokenizer.encode(item.prompt, add_special_tokens=False)
+        fmt_p = format_prompt_for_model(
+            tokenizer,
+            item.prompt,
+            is_synth_tok,
+            system_prompt="Answer the multiple-choice question directly with the exact correct option.",
+        )
+        p_ids = tokenizer.encode(fmt_p, add_special_tokens=False)
         c_ids = tokenizer.encode(" " + item.choices[item.answer_idx], add_special_tokens=False)
         inp, lbl = build_completion_only_example(
             p_ids, c_ids, tokenizer.eos_token_id, max_seq_len
@@ -2193,7 +2235,8 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
                 batch_size=cfg.gen_batch_size,
             )
             for prob, (comp_id_lists, comp_texts, _) in zip(gen_problems, batch_sampled):
-                p_ids = tokenizer.encode(prob.prompt, add_special_tokens=False)
+                fmt_p = format_prompt_for_model(tokenizer, prob.prompt, cfg.dry_run_cpu)
+                p_ids = tokenizer.encode(fmt_p, add_special_tokens=False)
                 seen_canon = set()
                 c_pass = 0
                 prob_kept: List[Tuple[str, Tuple[List[int], List[int]]]] = []
@@ -2479,7 +2522,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> BenchmarkConfig:
     p.add_argument("--retention-anchor-size", type=int, default=24)
     p.add_argument("--retention-eval-size", type=int, default=32)
     p.add_argument("--k-samples", type=int, default=4)
-    p.add_argument("--max-new-tokens", type=int, default=128)
+    p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--gen-batch-size", type=int, default=8)
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--grad-accum", type=int, default=8)
