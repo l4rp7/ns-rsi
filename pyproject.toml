@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ns-rsi"
-version = "0.1.0"
+version = "0.2.0"
 description = "Null-Space Recursive Self-Improvement (NS-RSI) for Dense and Sparse MoE LLMs"
 readme = "README.md"
 license = {text = "MIT"}
@@ -33,6 +33,10 @@ gpu = [
     "accelerate>=0.34",
     "bitsandbytes>=0.44",
     "datasets>=2.20",
+]
+viz = [
+    "matplotlib>=3.8",
+    "rich>=13.7",
 ]
 dev = [
     "pytest>=8.0",

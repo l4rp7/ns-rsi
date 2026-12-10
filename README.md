@@ -1,5 +1,47 @@
 # NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs
 
+## What's New in v0.2.0 (NS-RSI v2: Zero-Label Closed-Loop Recursive Self-Improvement)
+
+**NS-RSI v2** upgrades `ns-rsi` from single-step offline null-space projection to a **true zero-human-label, multi-generation closed-loop weight-rewriting engine** engineered for free **Colab T4 (15 GB)** and **Kaggle T4×2 (32 GB)** GPUs:
+
+- **Post-AdamW Null-Space Projection + Null-Space LoRA-A Init (`ns_rsi/fd_nullspace.py`):** Eliminates AdamW momentum and weight-decay subspace leakage (`3.68e-01` in v0.1 → **`8.88e-08`** in v0.2, a **4.1M×** reduction).
+- **Fold-Before-Sketch Online Weight Folding (`ns_rsi/v2_engine.py`):** Folds accepted $\Delta W_t = B_t A_t$ into base weights using $Q_t$ *before* folding Gen-$t$ activations into the Frequent-Directions sketch $Q_t \to Q_{t+1}$ and re-initializing `lora_A` in $\operatorname{null}(Q_{t+1}^\top)$.
+- **Spectral-Weighted Tikhonov FD + Plasticity Floor:** Soft projection $P_\lambda = I - V\operatorname{diag}(\sigma_i^2 / (\sigma_i^2 + \lambda))V^\top$ with `max_subspace_ratio` guaranteeing permanent orthogonal plasticity across unbounded generations, plus `normalize_frobenius` and resumable `state_dict()` checkpoints.
+- **4-Gate Anti-Collapse & Canary Controller (`ns_rsi/tri_gate_controller.py`):** Enforces Retention + Skill + Entropy Diversity + Held-Out Canary Anti-Deception gates with automatic rollback, optimizer reset, and adaptive trust-region LR backoff with 2-accept recovery hysteresis.
+- **Zero-Label Deterministic Verifier & Goldilocks Filter (`ns_rsi/closed_loop_verifier.py`):** AST-hardened Python/symbolic/algorithmic sandbox with automatic difficulty escalation and Goldilocks learnability filtering (`goldilocks_band`).
+
+### Verified CPU PyTorch Continual RSI Proof-of-Concept (`bench/verify_learnable_poc.py`)
+*(4 sequential zero-label generations; Gen-0 Retention Baseline `Acc = 100.00%`, `NLL = 0.0002`)*
+
+| Arm | Retention Acc | $\Delta$ Ret NLL | Current Task Skill | All-Task Continual Skill | Subspace Leakage |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `naive_star_lora` | `45.50%` (`-54.50 pp`) | `+7.9666` | `53.12%` | `47.34%` | — |
+| `v01_pre_adamw_grad_proj` | `75.50%` (`-24.50 pp`) | `+3.4333` | `74.37%` | `67.19%` | `3.68e-01` |
+| `o_lora` | `100.00%` (`+0.00 pp`) | `+0.0028` | `100.00%` | `39.06%` | — |
+| **`ns_rsi_v2` (v0.2.0)** | **`100.00%` (`+0.00 pp`)** | **`+0.0001`** | **`91.87%`** | **`93.59%`** | **`8.88e-08`** |
+
+### Quickstart (v0.2.0)
+
+```bash
+# Run full theorem + adversarial red-team test suite (all v0.1 + v0.2 tests)
+pytest -v
+
+# Run 4-generation CPU PyTorch continual RSI proof-of-concept (~5s)
+python3 bench/verify_learnable_poc.py
+
+# Run 4-arm closed-loop LLM ablation (Qwen2.5-1.5B-Instruct on T4 GPU, or --dry-run-cpu)
+python3 bench/ns_rsi_v2_closed_loop_bench.py --generations 4 --output-dir ./runs/ns_rsi_v2
+
+# Render 300-DPI 3-panel hero chart & live terminal watchdog
+python3 viz/plot_ns_rsi_v2_hero.py --receipt ./runs/ns_rsi_v2/ns_rsi_v2_receipt.json --out ./runs/ns_rsi_v2/hero.png
+python3 viz/live_rsi_terminal_demo.py --watch ./runs/ns_rsi_v2/events.jsonl --once --plain
+```
+
+> **1-Click Colab T4 / Kaggle T4×2 Notebook:** Open [`notebooks/ns_rsi_v2_closed_loop_t4_kaggle.ipynb`](notebooks/ns_rsi_v2_closed_loop_t4_kaggle.ipynb) for a self-contained, Drive-checkpointed 4-arm GPU run.
+
+---
+
+
 [![Open NS-Dense-RSI in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/l4rp7/ns-rsi/blob/main/notebooks/ns_dense_rsi_qwen_t4.ipynb)
 [![Open NS-MoE-RSI in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/l4rp7/ns-rsi/blob/main/notebooks/ns_moe_rsi_olmoe_t4.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
