@@ -45,7 +45,7 @@ from ns_rsi import (
 
 
 def test_v01_backward_compatibility() -> None:
-    assert ns_rsi.__version__ == "0.4.1"
+    assert ns_rsi.__version__ == "0.5.0"
     rng = np.random.default_rng(0)
     anchors = rng.standard_normal((32, 8))
     proj = NullSpaceProjector(method="svd", energy_threshold=1.0).fit(anchors)

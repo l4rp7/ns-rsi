@@ -103,7 +103,14 @@ from ns_rsi.local_daemon import (
     create_http_server,
 )
 
-__version__ = "0.4.1"
+from ns_rsi.gguf_export import (
+    export_lora_to_gguf,
+    inspect_gguf_file,
+    map_peft_key_to_gguf,
+    write_ollama_modelfile,
+)
+
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -132,6 +139,11 @@ __all__ = [
     "ShadowAdapterManager",
     "LocalRSIDaemon",
     "create_http_server",
+    # v0.5 GGUF / Ollama exports
+    "export_lora_to_gguf",
+    "inspect_gguf_file",
+    "map_peft_key_to_gguf",
+    "write_ollama_modelfile",
     # v0.3 exports
     "DynamicSpectralBudget",
     "LayerSpectralProfile",

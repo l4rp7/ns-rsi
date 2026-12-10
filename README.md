@@ -1,5 +1,12 @@
 # NS-RSI: Null-Space Recursive Self-Improvement for Local, Dense & Sparse MoE LLMs
 
+## What's New in `v0.5.0` ("GGUF & Local Stack")
+
+- **Pure-Python GGUF v3 LoRA Exporter (`ns_rsi/gguf_export.py`):** Atomically exports verified `LoRA_live` checkpoints into spec-compliant GGUF v3 LoRA adapters (`general.type = "adapter"`, `adapter.type = "lora"`) loadable directly by **`llama.cpp`** (`llama-server --lora`) and **`ollama`** (`Modelfile ADAPTER`).
+- **Auto-Export Hook in `ns-rsi-serve`:** Pass `--export-gguf ./ns_rsi_latest.gguf --gguf-arch qwen2 --ollama-base qwen2.5:1.5b` and every verified RSI hot-swap (or rollback) atomically updates your `.gguf` adapter and `Modelfile`.
+- **Standalone CLI (`ns-rsi-export-gguf`):** Export any saved checkpoint on demand (`ns-rsi-export-gguf --state-dir ./ns_rsi_state --out ./ns_rsi_latest.gguf --ollama-base qwen2.5:1.5b`).
+- **PyPI & Zenodo Ready:** Added GitHub Actions OIDC Trusted Publisher workflow (`.github/workflows/publish-pypi.yml`) and `.zenodo.json` metadata.
+
 ## What's New in `v0.4.0` ("Local Daemon")
 
 Built specifically for **consumer PCs & local AI rigs** (`r/LocalLLaMA`, RTX 3090/4090/5090, Apple Silicon, or CPU demo mode). Run a local OpenAI-compatible server (`ns-rsi-serve`) that serves foreground chat with **zero lag** while running background Null-Space RSI during idle GPU cycles:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ns-rsi"
-version = "0.4.1"
+version = "0.5.0"
 description = "Null-Space Recursive Self-Improvement (NS-RSI) for Dense and Sparse MoE LLMs"
 readme = "README.md"
 license = {text = "MIT"}
@@ -20,6 +20,17 @@ keywords = [
     "llm",
     "olmoe",
     "qwen",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
     "numpy>=1.24",
@@ -44,6 +55,7 @@ dev = [
 
 [project.scripts]
 ns-rsi-serve = "ns_rsi.local_daemon:main"
+ns-rsi-export-gguf = "ns_rsi.gguf_export:main"
 
 [project.urls]
 Homepage = "https://l4rp7.github.io/"

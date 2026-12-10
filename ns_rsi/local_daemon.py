@@ -52,6 +52,7 @@ from ns_rsi.closed_loop_verifier import (
     VerifiableTask,
 )
 from ns_rsi.fd_nullspace import FrequentDirectionsHookManager
+from ns_rsi.gguf_export import export_lora_to_gguf, write_ollama_modelfile
 from ns_rsi.resource_governor import GovernorDecision, ResourceGovernor
 
 
@@ -881,6 +882,9 @@ class ShadowAdapterManager:
         keep_last_k: int = 3,
         governor: Optional[ResourceGovernor] = None,
         immutable_kernel_config: Optional[Dict[str, Any]] = None,
+        gguf_export_path: Optional[str | Path] = None,
+        gguf_arch: str = "qwen2",
+        ollama_base: Optional[str] = None,
     ) -> None:
         self.backend = backend
         self.state_dir = Path(state_dir)
@@ -902,6 +906,9 @@ class ShadowAdapterManager:
         self.last_swap_latency_ms: float = 0.0
         self.last_cycle_report: Optional[RSICycleReport] = None
         self.history: List[Dict[str, Any]] = []
+        self.gguf_export_path: Optional[Path] = Path(gguf_export_path) if gguf_export_path else None
+        self.gguf_arch: str = str(gguf_arch)
+        self.ollama_base: Optional[str] = ollama_base
 
         self._bootstrap_or_recover()
 
@@ -930,6 +937,25 @@ class ShadowAdapterManager:
                 extra={"model_name": self.backend.model_name},
             )
             self.generation = 0
+
+    def _maybe_export_gguf(self, *, score: float) -> Optional[Dict[str, Any]]:
+        if self.gguf_export_path is None:
+            return None
+        info = export_lora_to_gguf(
+            self.backend.get_live_lora_state(),
+            self.gguf_export_path,
+            architecture=self.gguf_arch,
+            generation=self.generation,
+            score=score,
+            kernel_sha256=self.meta_evolver.kernel_sha256[:16],
+        )
+        if self.ollama_base:
+            write_ollama_modelfile(
+                self.gguf_export_path,
+                self.gguf_export_path.with_name("Modelfile"),
+                base_model=self.ollama_base,
+            )
+        return info
 
     def _evaluate_immutable_gates(self, m: ShadowEvalMetrics) -> Tuple[bool, str, str]:
         """Verify shadow metrics strictly against the Immutable Safety Kernel."""
@@ -1021,6 +1047,7 @@ class ShadowAdapterManager:
                     retention_nll=metrics.retention_nll,
                     extra={"cycle_id": cycle_id, "swap_latency_ms": round(swap_ms, 3)},
                 )
+                self._maybe_export_gguf(score=metrics.skill_score)
                 strat_after = self.meta_evolver.adapt_after_outcome(accepted=True)
                 rep = RSICycleReport(
                     cycle_id=cycle_id,
@@ -1082,6 +1109,7 @@ class ShadowAdapterManager:
                 setattr(self.backend, "current_skill_score", rec.score)
             if hasattr(self.backend, "current_generation"):
                 setattr(self.backend, "current_generation", rec.generation)
+            self._maybe_export_gguf(score=rec.score)
             return {
                 "rolled_back_to": rec.checkpoint_id,
                 "generation": rec.generation,
@@ -1358,6 +1386,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-gpu-temp", type=float, default=78.0)
     parser.add_argument("--min-free-vram-mb", type=float, default=2048.0)
     parser.add_argument("--poll-interval-sec", type=float, default=5.0)
+    parser.add_argument("--export-gguf", type=str, default=None, help="Auto-export verified LoRA_live to this .gguf path for llama.cpp/Ollama.")
+    parser.add_argument("--gguf-arch", type=str, default="qwen2", help="GGUF architecture tag (qwen2, llama, mistral).")
+    parser.add_argument("--ollama-base", type=str, default=None, help="If set with --export-gguf, also write an Ollama Modelfile.")
     args = parser.parse_args(argv)
 
     backend: BaseLocalBackend
@@ -1377,6 +1408,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_disk_mb=args.max_disk_mb,
         keep_last_k=args.keep_last_k,
         governor=governor,
+        gguf_export_path=args.export_gguf,
+        gguf_arch=args.gguf_arch,
+        ollama_base=args.ollama_base,
     )
     daemon = LocalRSIDaemon(manager, poll_interval_sec=args.poll_interval_sec)
     daemon.start()

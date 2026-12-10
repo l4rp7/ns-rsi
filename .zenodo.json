@@ -1,0 +1,23 @@
+{
+  "title": "NS-RSI: Null-Space Recursive Self-Improvement Framework and Local Shadow-Adapter Daemon",
+  "upload_type": "software",
+  "description": "Open-source model-level recursive self-improvement (RSI) framework and consumer-GPU local daemon for dense and sparse MoE LLMs with online Frequent-Directions null-space zero-forgetting projection, dual-buffer Shadow-Adapter hot-swapping, power-outage-safe SHA-256 delta checkpoints, SimPO contrastive failure rollback, and pure-Python GGUF v3 LoRA export for llama.cpp and Ollama.",
+  "creators": [
+    {
+      "name": "Bendkule, Shlok",
+      "orcid": "0009-0004-8376-4387"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "recursive-self-improvement",
+    "null-space-projection",
+    "continual-learning",
+    "local-llm",
+    "lora",
+    "gguf",
+    "ollama",
+    "llama-cpp",
+    "mixture-of-experts"
+  ]
+}
