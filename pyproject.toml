@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ns-rsi"
-version = "0.3.0"
+version = "0.4.0"
 description = "Null-Space Recursive Self-Improvement (NS-RSI) for Dense and Sparse MoE LLMs"
 readme = "README.md"
 license = {text = "MIT"}
@@ -41,6 +41,9 @@ viz = [
 dev = [
     "pytest>=8.0",
 ]
+
+[project.scripts]
+ns-rsi-serve = "ns_rsi.local_daemon:main"
 
 [project.urls]
 Homepage = "https://l4rp7.github.io/"

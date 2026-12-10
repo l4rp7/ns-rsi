@@ -1,5 +1,35 @@
-# NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs
+# NS-RSI: Null-Space Recursive Self-Improvement for Local, Dense & Sparse MoE LLMs
 
+## What's New in `v0.4.0` ("Local Daemon")
+
+Built specifically for **consumer PCs & local AI rigs** (`r/LocalLLaMA`, RTX 3090/4090/5090, Apple Silicon, or CPU demo mode). Run a local OpenAI-compatible server (`ns-rsi-serve`) that serves foreground chat with **zero lag** while running background Null-Space RSI during idle GPU cycles:
+
+- **Shadow-Adapter Dual-Buffer Hot-Swap (`ns_rsi/local_daemon.py`)**: `LoRA_live` serves `/v1/chat/completions` while `LoRA_shadow` trains during idle cycles and hot-swaps atomically (`< 5 ms`) between user turns.
+- **Power-Outage-Safe, Storage-Bounded Checkpoints (`ns_rsi/checkpoint_manager.py`)**: Saves compact LoRA deltas with atomic `tmp -> fsync -> os.replace` + SHA-256 `manifest.json`. Automatically quarantines corrupted/partial writes on boot after a crash or power outage and enforces a strict ring-buffer disk cap (`--max-disk-mb 500`, `--keep-last-k 3`, pinning `gen0` + `best` + `active`).
+- **Failure-Aware Contrastive Rollback (`ns_rsi/failure_memory.py`)**: When an RSI cycle degrades performance, weights revert cleanly to the last verified checkpoint while `failure_ledger.jsonl` retains *what went wrong*, feeding a differentiable SimPO/DPO-Lite contrastive loss (`compute_contrastive_failure_loss`) + reflection hints into the next cycle.
+- **Safe Meta-RSI + Immutable Kernel (`MetaRSIEvolver`)**: Adapts mutable RSI knobs (`learning_rate`, `kl_beta`, `temperature`, `contrastive_weight`) from gate outcomes while verifying an **Immutable Kernel SHA-256** over Retention/Canary/Tri-Gate thresholds so the model can never reward-hack its own verifier.
+- **Desktop Resource Governor (`ns_rsi/resource_governor.py`)**: Instantly pauses RSI on active user requests, within `--idle-grace-sec`, or when GPU temperature exceeds `--max-gpu-temp` (78°C) or free VRAM drops below `--min-free-vram-mb`.
+
+### Local Daemon Quickstart (`ns-rsi-serve`)
+
+```bash
+# Install editable package
+pip install -e .
+
+# 1. Instant zero-GPU laptop demo (real PyTorch LoRA shadow-adapter + HTTP server)
+ns-rsi-serve --demo-cpu --port 8080 --state-dir ./ns_rsi_state
+
+# 2. Real local HuggingFace + PEFT model (e.g. Qwen2.5-1.5B / 7B on consumer GPU)
+ns-rsi-serve --model Qwen/Qwen2.5-1.5B-Instruct --port 8080 --max-disk-mb 500 --max-gpu-temp 78
+
+# Point Open WebUI / Cline / Continue.dev to http://127.0.0.1:8080/v1
+# Inspect live RSI telemetry, log a user correction, or trigger/rollback manually:
+curl http://127.0.0.1:8080/v1/rsi/status
+curl -X POST http://127.0.0.1:8080/v1/rsi/feedback -H "Content-Type: application/json" \
+  -d '{"prompt":"17 * 23 = ?","chosen_good":"391","rejected_bad":"381"}'
+curl -X POST http://127.0.0.1:8080/v1/rsi/trigger -H "Content-Type: application/json" -d '{"force":true}'
+curl -X POST http://127.0.0.1:8080/v1/rsi/rollback -H "Content-Type: application/json" -d '{}'
+```
 
 ## What's New in `v0.3.0` ("Apex")
 

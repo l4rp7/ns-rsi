@@ -1,16 +1,16 @@
-"""NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs.
+"""NS-RSI: Null-Space Recursive Self-Improvement for Dense, Sparse MoE, and Local LLMs.
 
-v0.3 ("Apex") adds Dual-Space Invariance, Spectral-Entropy Dynamic Rank Allocation,
-and GRPO-Lite Verification Advantage Weighting on top of v0.2's closed-loop engine:
-  - DynamicSpectralBudget & compute_effective_rank (Roy-Vetterli layer rank allocator)
-  - AnchorKLRegularizer (CPU-stored top-K Gen-0 Forward-KL trust region)
-  - VerificationAdvantageWeighter (GRPO-Lite inverse-difficulty x diversity weighting)
-  - FrequentDirectionsNullSpace & FrequentDirectionsHookManager (online FD sketch)
-  - ClosedLoopSelfPlayEngine & DeterministicSandboxVerifier (zero-label Pass@K)
-  - TriGateRSIController (Retention + Skill + Anti-Collapse Diversity gates)
+v0.4 ("Local Daemon") adds a production-grade consumer-PC Local RSI Daemon on top of
+v0.3's Apex engine:
+  - ShadowAdapterManager & LocalRSIDaemon (dual-buffer LoRA_live / LoRA_shadow <5ms hot-swap)
+  - PowerSafeCheckpointManager & CheckpointRecord (atomic fsync + SHA-256 + ring-buffer quota)
+  - FailureMemory, compute_contrastive_failure_loss & MetaRSIEvolver (contrastive rollback + Immutable Kernel)
+  - ResourceGovernor (idle-grace, GPU thermal throttle, VRAM headroom)
+  - Zero-dependency OpenAI-compatible HTTP server (`create_http_server`, CLI `ns-rsi-serve`)
 
 Fully backward-compatible with v0.1 (`NullSpaceProjector`, `GatedRollbackController`,
-`NSDenseRSIRunner`, `NSMoERSIRunner`) and v0.2 (`NSRSIv2Engine`).
+`NSDenseRSIRunner`, `NSMoERSIRunner`), v0.2 (`NSRSIv2Engine`), and v0.3 (`DynamicSpectralBudget`,
+`AnchorKLRegularizer`, `VerificationAdvantageWeighter`).
 
 Author: Shlok Bendkule (l4rp7)
 ORCID: https://orcid.org/0009-0004-8376-4387
@@ -68,14 +68,42 @@ from ns_rsi.dual_space_regularizer import (
     VerificationAdvantageWeighter,
     WeightedTrace,
 )
-from .v2_engine import (
+from ns_rsi.v2_engine import (
     GenerationStepReport,
     NSRSIv2Engine,
     append_jsonl,
     atomic_write_json,
 )
+from ns_rsi.checkpoint_manager import (
+    CheckpointRecord,
+    PowerSafeCheckpointManager,
+)
+from ns_rsi.failure_memory import (
+    FailureEpisode,
+    FailureMemory,
+    MetaRSIEvolver,
+    RSIStrategy,
+    SecurityError,
+    compute_contrastive_failure_loss,
+)
+from ns_rsi.resource_governor import (
+    GovernorDecision,
+    ResourceGovernor,
+    query_nvidia_gpu_stats,
+)
+from ns_rsi.local_daemon import (
+    DEFAULT_IMMUTABLE_KERNEL,
+    BaseLocalBackend,
+    DemoCPUBackend,
+    HFLoRABackend,
+    LocalRSIDaemon,
+    RSICycleReport,
+    ShadowAdapterManager,
+    ShadowEvalMetrics,
+    create_http_server,
+)
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -83,6 +111,27 @@ __all__ = [
     "GenerationStepReport",
     "atomic_write_json",
     "append_jsonl",
+    # v0.4 Local Daemon exports
+    "CheckpointRecord",
+    "PowerSafeCheckpointManager",
+    "FailureEpisode",
+    "FailureMemory",
+    "RSIStrategy",
+    "MetaRSIEvolver",
+    "SecurityError",
+    "compute_contrastive_failure_loss",
+    "GovernorDecision",
+    "ResourceGovernor",
+    "query_nvidia_gpu_stats",
+    "DEFAULT_IMMUTABLE_KERNEL",
+    "BaseLocalBackend",
+    "DemoCPUBackend",
+    "HFLoRABackend",
+    "ShadowEvalMetrics",
+    "RSICycleReport",
+    "ShadowAdapterManager",
+    "LocalRSIDaemon",
+    "create_http_server",
     # v0.3 exports
     "DynamicSpectralBudget",
     "LayerSpectralProfile",
