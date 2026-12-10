@@ -103,7 +103,7 @@ from ns_rsi.local_daemon import (
     create_http_server,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = [
     "__version__",

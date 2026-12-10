@@ -11,7 +11,7 @@ authors:
 repository-code: "https://github.com/l4rp7/ns-rsi"
 url: "https://l4rp7.github.io/"
 license: MIT
-version: "0.4.0"
+version: "0.4.1"
 date-released: "2026-12-10"
 keywords:
   - recursive-self-improvement

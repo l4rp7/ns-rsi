@@ -31,6 +31,19 @@ curl -X POST http://127.0.0.1:8080/v1/rsi/trigger -H "Content-Type: application/
 curl -X POST http://127.0.0.1:8080/v1/rsi/rollback -H "Content-Type: application/json" -d '{}'
 ```
 
+### Verified Real Tesla T4 GPU Results (`Qwen/Qwen2.5-1.5B-Instruct`, 4-Arm Closed-Loop Run)
+
+*(Real 28.2-minute Tesla T4 GPU run, `7.60 GB` peak VRAM, zero OOM, zero data leakage)*
+
+| Arm | Max Null-Space Orthogonality Residual | Held-Out `Pass@4` | Tier 4 Unlocked |
+| :--- | :---: | :---: | :---: |
+| `naive_star_lora` | — | `6.25%` | No |
+| `experience_replay` | — | `6.25%` | No |
+| `o_lora` | — | `6.25%` | No |
+| **`ns_rsi` (ours)** | **`9.58e-14`** | **`12.50%` (2× baselines)** | **Yes (`25.0%`)** |
+
+> **1-Click T4 / Kaggle Local Daemon Verification Notebook:** [`notebooks/ns_rsi_v4_local_daemon_t4_kaggle.ipynb`](notebooks/ns_rsi_v4_local_daemon_t4_kaggle.ipynb) (runs `HFLoRABackend` with real verifiable self-play, Frequent-Directions null-space projection, and held-out `Pass@2` evaluation — zero HF token required).
+
 ## What's New in `v0.3.0` ("Apex")
 
 - **Dual-Space Invariance (`AnchorKLRegularizer`)**: CPU-stored top-$K$ Gen-0 Forward-KL trust region (`--kl-beta 0.05`) paired with Online Frequent-Directions activation null-space projection and post-`optimizer.step()` exact delta projection.

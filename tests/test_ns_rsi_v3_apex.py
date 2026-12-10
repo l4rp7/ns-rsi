@@ -301,7 +301,7 @@ def test_ns_rsi_v3_engine_integrated_spectral_and_kl(tmp_path: Path) -> None:
 
 
 def test_v030_exports_and_version() -> None:
-    assert ns_rsi.__version__ == "0.4.0"
+    assert ns_rsi.__version__ == "0.4.1"
     for sym in (
         "DynamicSpectralBudget",
         "LayerSpectralProfile",
