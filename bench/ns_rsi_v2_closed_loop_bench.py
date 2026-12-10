@@ -896,9 +896,16 @@ def load_retention_splits(cfg: BenchmarkConfig) -> Tuple[List[RetentionMCQItem],
                     )
                 )
 
-            if len(items) >= total_needed:
-                rng.shuffle(items)
-                return items[: cfg.retention_anchor_size], items[cfg.retention_anchor_size : total_needed]
+            dedup_items: List[RetentionMCQItem] = []
+            seen_ret_h: set = set()
+            for it in items:
+                h = _sha256_text(it.prompt)
+                if h not in seen_ret_h:
+                    seen_ret_h.add(h)
+                    dedup_items.append(it)
+            if len(dedup_items) >= total_needed:
+                rng.shuffle(dedup_items)
+                return dedup_items[: cfg.retention_anchor_size], dedup_items[cfg.retention_anchor_size : total_needed]
         except Exception as exc:
             print(f"[warn] HF datasets MMLU/ARC load failed ({exc}); falling back to deterministic synthetic MCQ.")
 
@@ -1818,13 +1825,32 @@ def build_curriculum_streams(
     eval_by_tier: Dict[int, List[UnlabeledProblem]] = {t: [] for t in range(1, 5)}
 
     per_tier_train = cfg.problems_per_gen * cfg.generations
+    seen_eval_hashes: set = set()
+    seen_train_hashes: set = set()
     for tier in range(1, 5):
-        for i in range(per_tier_train):
-            seed_val = cfg.seed + 100_000 * tier + i
-            train_pool_by_tier[tier].append(gen_fn(tier, seed_val, f"tr_t{tier}_{i:04d}"))
-        for j in range(cfg.eval_problems_per_tier):
-            seed_val = cfg.seed + 900_000 + 10_000 * tier + j
-            eval_by_tier[tier].append(gen_fn(tier, seed_val, f"ev_t{tier}_{j:04d}"))
+        # 1. Build held-out eval pool first with guaranteed unique prompt hashes
+        seed_cursor = cfg.seed + 900_000 + 10_000 * tier
+        j = 0
+        while j < cfg.eval_problems_per_tier:
+            cand = gen_fn(tier, seed_cursor, f"ev_t{tier}_{j:04d}")
+            seed_cursor += 1
+            if _sha256_text(cand.prompt) in seen_eval_hashes:
+                continue
+            seen_eval_hashes.add(_sha256_text(cand.prompt))
+            eval_by_tier[tier].append(cand)
+            j += 1
+
+        # 2. Build train pool strictly disjoint from eval pool (zero hash collisions)
+        seed_cursor = cfg.seed + 100_000 * tier
+        i = 0
+        while i < per_tier_train:
+            cand = gen_fn(tier, seed_cursor, f"tr_t{tier}_{i:04d}")
+            seed_cursor += 1
+            if _sha256_text(cand.prompt) in seen_eval_hashes or _sha256_text(cand.prompt) in seen_train_hashes:
+                continue
+            seen_train_hashes.add(_sha256_text(cand.prompt))
+            train_pool_by_tier[tier].append(cand)
+            i += 1
 
     return train_pool_by_tier, eval_by_tier
 
