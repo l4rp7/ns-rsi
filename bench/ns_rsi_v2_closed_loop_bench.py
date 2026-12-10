@@ -1483,6 +1483,8 @@ def load_model_and_tokenizer(cfg: BenchmarkConfig) -> Tuple[nn.Module, Any, torc
         task_type=TaskType.CAUSAL_LM,
     )
     model = get_peft_model(base_model, lora_cfg)
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
 
     # Enforce fp32 trainable LoRA adapters over frozen fp16 base weights (T4-safe & numerically exact)
     for name, p in model.named_parameters():
@@ -1547,8 +1549,10 @@ def sample_k_completions_with_entropy(
         return comp_id_lists, comp_texts, mean_ent
 
     # Real HuggingFace CausalLM sampling with output_scores for exact token entropy
+    attn_mask = torch.ones_like(inp)
     gen_out = model.generate(
         input_ids=inp,
+        attention_mask=attn_mask,
         max_new_tokens=max_new_tokens,
         do_sample=True,
         temperature=temperature,
@@ -1556,6 +1560,7 @@ def sample_k_completions_with_entropy(
         num_return_sequences=k,
         pad_token_id=tokenizer.pad_token_id,
         eos_token_id=tokenizer.eos_token_id,
+        use_cache=True,
         return_dict_in_generate=True,
         output_scores=True,
     )
