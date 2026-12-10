@@ -1,12 +1,16 @@
 """NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs.
 
-v0.2 adds true closed-loop, zero-external-label, inference-time self-rewriting:
+v0.3 ("Apex") adds Dual-Space Invariance, Spectral-Entropy Dynamic Rank Allocation,
+and GRPO-Lite Verification Advantage Weighting on top of v0.2's closed-loop engine:
+  - DynamicSpectralBudget & compute_effective_rank (Roy-Vetterli layer rank allocator)
+  - AnchorKLRegularizer (CPU-stored top-K Gen-0 Forward-KL trust region)
+  - VerificationAdvantageWeighter (GRPO-Lite inverse-difficulty x diversity weighting)
   - FrequentDirectionsNullSpace & FrequentDirectionsHookManager (online FD sketch)
   - ClosedLoopSelfPlayEngine & DeterministicSandboxVerifier (zero-label Pass@K)
   - TriGateRSIController (Retention + Skill + Anti-Collapse Diversity gates)
 
 Fully backward-compatible with v0.1 (`NullSpaceProjector`, `GatedRollbackController`,
-`NSDenseRSIRunner`, `NSMoERSIRunner`).
+`NSDenseRSIRunner`, `NSMoERSIRunner`) and v0.2 (`NSRSIv2Engine`).
 
 Author: Shlok Bendkule (l4rp7)
 ORCID: https://orcid.org/0009-0004-8376-4387
@@ -53,10 +57,17 @@ from ns_rsi.tri_gate_controller import (
     restore_model_state,
     snapshot_model_state,
 )
-
-__version__ = "0.2.0"
-
-
+from ns_rsi.spectral_budget import (
+    DynamicSpectralBudget,
+    LayerSpectralProfile,
+    compute_effective_rank,
+)
+from ns_rsi.dual_space_regularizer import (
+    AnchorKLRegularizer,
+    AnchorLogitSnapshot,
+    VerificationAdvantageWeighter,
+    WeightedTrace,
+)
 from .v2_engine import (
     GenerationStepReport,
     NSRSIv2Engine,
@@ -64,11 +75,22 @@ from .v2_engine import (
     atomic_write_json,
 )
 
+__version__ = "0.3.0"
+
 __all__ = [
+    "__version__",
     "NSRSIv2Engine",
     "GenerationStepReport",
     "atomic_write_json",
     "append_jsonl",
+    # v0.3 exports
+    "DynamicSpectralBudget",
+    "LayerSpectralProfile",
+    "compute_effective_rank",
+    "AnchorKLRegularizer",
+    "AnchorLogitSnapshot",
+    "VerificationAdvantageWeighter",
+    "WeightedTrace",
     # v0.1 exports (backward-compatible)
     "NullSpaceProjector",
     "GatedRollbackController",

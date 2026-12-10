@@ -51,10 +51,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 try:
-    from ns_rsi import append_jsonl as _ns_append_jsonl, atomic_write_json as _ns_atomic_write_json
+    from ns_rsi import (
+        AnchorKLRegularizer,
+        DynamicSpectralBudget,
+        VerificationAdvantageWeighter,
+        append_jsonl as _ns_append_jsonl,
+        atomic_write_json as _ns_atomic_write_json,
+    )
     _HAS_NS_RSI_PKG = True
 except ImportError:
     _HAS_NS_RSI_PKG = False
+    AnchorKLRegularizer = None  # type: ignore
+    DynamicSpectralBudget = None  # type: ignore
+    VerificationAdvantageWeighter = None  # type: ignore
 
     def _ns_atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -135,6 +144,11 @@ class BenchmarkConfig:
     min_pass_at_k_ratio: float = 0.85
     min_unique_valid_ratio: float = 0.35
     min_entropy_ratio: float = 0.50
+    # v0.3.0 Dual-Space KL + GRPO-Lite Advantage Weighting + Resumability
+    kl_beta: float = 0.05
+    kl_top_k: int = 32
+    use_grpo_lite: bool = True
+    resume: bool = False
 
     # Arms & output
     arms: Tuple[str, ...] = (
@@ -1728,6 +1742,8 @@ def train_one_generation(
     device: torch.device,
     fd_manager: Optional[OnlineFDNullSpaceManager] = None,
     olora_tracker: Optional[OLoRAOrthogonalityTracker] = None,
+    trace_weights: Optional[Sequence[float]] = None,
+    kl_regularizer: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run completion-only masked online LoRA rewriting with grad_accum=8."""
     if not verified_examples:
@@ -1758,11 +1774,25 @@ def train_one_generation(
         out = model(input_ids=inp, labels=lbl)
         loss = out["loss"] if isinstance(out, dict) else out.loss
 
+        # v0.3.0 GRPO-Lite inverse-difficulty x diversity advantage weighting (Arm 4)
+        if arm == "ns_rsi_v2" and trace_weights is not None and idx < len(trace_weights):
+            loss = loss * float(trace_weights[idx])
+
         # Arm 3: O-LoRA adapter-space orthogonality penalty
         if arm == "o_lora" and olora_tracker is not None:
             ortho_pen, o_res = olora_tracker.penalty(model, device)
             loss = loss + ortho_pen
             olora_res_vals.append(o_res)
+
+        # v0.3.0 Dual-Space Anchor-KL trust region (Arm 4, interleaved every 2 micro-batches)
+        if (
+            arm == "ns_rsi_v2"
+            and kl_regularizer is not None
+            and cfg.kl_beta > 0.0
+            and ((idx + 1) % max(1, cfg.replay_every_n_steps) == 0 or idx == len(verified_examples) - 1)
+        ):
+            kl_pen = kl_regularizer.kl_loss(model, device=device, n_batches=1)
+            loss = loss + kl_pen
 
         (loss / cfg.grad_accum).backward()
         accum_count += 1
@@ -1919,10 +1949,40 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
         f"Entropy={base_skill['mean_token_entropy']:.3f}"
     )
 
+    out_dir = Path(cfg.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resume_path = out_dir / "resume_state.json"
+    events_path = out_dir / "events.jsonl"
+
     all_records: List[GenerationRecord] = []
     arm_summaries: Dict[str, Any] = {}
+    completed_arms: set = set()
+
+    if cfg.resume and resume_path.exists():
+        try:
+            saved = json.loads(resume_path.read_text(encoding="utf-8"))
+            sig_match = (
+                saved.get("seed") == cfg.seed
+                and saved.get("model_id") == cfg.model_id
+                and saved.get("generations") == cfg.generations
+                and saved.get("dry_run_cpu") == cfg.dry_run_cpu
+            )
+            if sig_match:
+                completed_arms = set(saved.get("completed_arms", []))
+                arm_summaries = dict(saved.get("arm_summaries", {}))
+                all_records = [GenerationRecord(**r) for r in saved.get("records", [])]
+                print(f"[RESUME] Restored {len(completed_arms)} completed arm(s): {sorted(completed_arms)}")
+            else:
+                print("[RESUME] Existing resume_state.json config mismatch; starting fresh.")
+        except Exception as exc:
+            print(f"[RESUME] Failed to load resume_state.json ({exc}); starting fresh.")
+    elif events_path.exists():
+        events_path.unlink()
 
     for arm in cfg.arms:
+        if arm in completed_arms:
+            print(f"=== [RESUME] Skipping already-completed arm: {arm} ===")
+            continue
         print(f"\n=== Running Paired Arm: {arm} ===")
         # Reset exact Gen-0 weights and RNG seed for 100% paired fairness
         restore_trainable_params(model, gen0_trainable_state)
@@ -1940,6 +2000,8 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
         fd_manager: Optional[OnlineFDNullSpaceManager] = None
         tri_gate: Optional[TriGateAntiCollapseController] = None
         olora_tracker: Optional[OLoRAOrthogonalityTracker] = None
+        kl_regularizer: Optional[Any] = None
+        advantage_weighter: Optional[Any] = None
 
         if arm == "ns_rsi_v2":
             fd_manager = OnlineFDNullSpaceManager(
@@ -1948,9 +2010,17 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
                 max_rank=cfg.fd_max_rank,
             )
             fd_ranks = fd_manager.update_from_batches(model, anchor_input_only, device)
+            if _HAS_NS_RSI_PKG and AnchorKLRegularizer is not None and cfg.kl_beta > 0.0:
+                kl_regularizer = AnchorKLRegularizer(beta=cfg.kl_beta, top_k=cfg.kl_top_k)
+                n_kl = kl_regularizer.capture_gen0_anchors(model, anchor_input_only[:8], device=device)
+            else:
+                n_kl = 0
+            if _HAS_NS_RSI_PKG and VerificationAdvantageWeighter is not None and cfg.use_grpo_lite:
+                advantage_weighter = VerificationAdvantageWeighter()
             print(
-                f"  [FD NullSpace] Initialized {len(fd_ranks)} LoRA layers "
-                f"(mean rank={np.mean(list(fd_ranks.values())):.1f})"
+                f"  [NS-RSI v0.3] Initialized {len(fd_ranks)} LoRA layers "
+                f"(mean rank={np.mean(list(fd_ranks.values())):.1f}, kl_anchors={n_kl}, "
+                f"kl_beta={cfg.kl_beta}, grpo_lite={advantage_weighter is not None})"
             )
             tri_gate = TriGateAntiCollapseController(cfg)
             tri_gate.set_baseline(
@@ -2007,6 +2077,7 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
 
             # Step A: Self-generate K=4 candidate solutions per unlabeled problem & verify deterministically
             verified_examples: List[Tuple[List[int], List[int]]] = []
+            verified_meta: List[Tuple[str, str, float, Tuple[List[int], List[int]]]] = []
             gen_pass_rates: List[float] = []
             for prob in gen_problems:
                 p_ids = tokenizer.encode(prob.prompt, add_special_tokens=False)
@@ -2023,20 +2094,28 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
                 )
                 seen_canon = set()
                 c_pass = 0
-                kept_for_prob = 0
+                prob_kept: List[Tuple[str, Tuple[List[int], List[int]]]] = []
                 for c_ids, txt in zip(comp_id_lists, comp_texts):
                     if verify_completion(prob, txt, timeout_sec=cfg.verifier_timeout_sec):
                         c_pass += 1
                         fn_name = prob.verifier_payload.get("func_name")
                         canon = canonicalize_solution(txt, prob.verifier_type, fn_name)
-                        if canon not in seen_canon and kept_for_prob < cfg.max_verified_per_problem:
+                        if canon not in seen_canon and len(prob_kept) < cfg.max_verified_per_problem:
                             seen_canon.add(canon)
                             ex = build_completion_only_example(
                                 p_ids, c_ids, tokenizer.eos_token_id, cfg.max_seq_len
                             )
-                            verified_examples.append(ex)
-                            kept_for_prob += 1
-                gen_pass_rates.append(c_pass / float(cfg.k_samples))
+                            prob_kept.append((canon, ex))
+                p_rate = c_pass / float(cfg.k_samples)
+                gen_pass_rates.append(p_rate)
+                for canon, ex in prob_kept:
+                    verified_examples.append(ex)
+                    verified_meta.append((prob.problem_id, canon, p_rate, ex))
+
+            trace_weights: Optional[List[float]] = None
+            if arm == "ns_rsi_v2" and advantage_weighter is not None and verified_meta:
+                scored = advantage_weighter.score_traces(verified_meta)
+                trace_weights = [wt.weight for wt in scored]
 
             # Step B: Online completion-only masked LoRA weight rewriting
             train_stats = train_one_generation(
@@ -2049,6 +2128,8 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
                 device=device,
                 fd_manager=fd_manager,
                 olora_tracker=olora_tracker,
+                trace_weights=trace_weights,
+                kl_regularizer=kl_regularizer,
             )
 
             # Step C: Evaluate held-out skill + held-out general retention
@@ -2168,10 +2249,21 @@ def run_benchmark(cfg: BenchmarkConfig) -> Dict[str, Any]:
             "total_wall_clock_sec": round(sum(r.wall_clock_sec for r in arm_records), 4),
             "peak_vram_mb": max(r.peak_vram_mb for r in arm_records),
         }
+        completed_arms.add(arm)
+        _ns_atomic_write_json(
+            str(resume_path),
+            {
+                "seed": cfg.seed,
+                "model_id": cfg.model_id,
+                "generations": cfg.generations,
+                "dry_run_cpu": cfg.dry_run_cpu,
+                "completed_arms": sorted(completed_arms),
+                "arm_summaries": arm_summaries,
+                "records": [asdict(r) for r in all_records],
+            },
+        )
 
     # 5. Export JSON Receipt & CSV Table
-    out_dir = Path(cfg.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     prefix = "dry_run" if cfg.dry_run_cpu else "ns_rsi_v2_closed_loop"
     json_path = out_dir / f"{prefix}_receipt.json"
     csv_path = out_dir / f"{prefix}_metrics.csv"
@@ -2295,6 +2387,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> BenchmarkConfig:
     p.add_argument("--fd-max-rank", type=int, default=32)
     p.add_argument("--max-delta-nll", type=float, default=0.03)
     p.add_argument("--max-retention-drop-pp", type=float, default=1.0)
+    p.add_argument("--kl-beta", type=float, default=0.05, help="v0.3 Dual-Space Gen-0 Anchor-KL trust-region weight")
+    p.add_argument("--kl-top-k", type=int, default=32, help="Top-K logits per position for Anchor-KL")
+    p.add_argument("--no-grpo-lite", action="store_true", help="Disable v0.3 GRPO-Lite inverse-difficulty x diversity weighting")
+    p.add_argument("--resume", action="store_true", help="Resume from crash-safe resume_state.json in output-dir")
     p.add_argument("--output-dir", default=".")
     args = p.parse_args(argv)
 
@@ -2318,6 +2414,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> BenchmarkConfig:
         fd_max_rank=args.fd_max_rank,
         max_delta_nll=args.max_delta_nll,
         max_retention_drop_pp=args.max_retention_drop_pp,
+        kl_beta=args.kl_beta,
+        kl_top_k=args.kl_top_k,
+        use_grpo_lite=not args.no_grpo_lite,
+        resume=args.resume,
         output_dir=args.output_dir,
     )
     if cfg.dry_run_cpu:

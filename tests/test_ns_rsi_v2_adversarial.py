@@ -31,7 +31,7 @@ from ns_rsi import (
 )
 
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
+ROOT_DIR = Path(__file__).resolve().parents[2]  # .../ns_rsi_v2_breakthrough
 
 
 class _FP32LoRALinear(nn.Module):
@@ -619,7 +619,7 @@ def test_live_watchdog_parses_real_events_jsonl_once() -> None:
 def test_zero_shortcut_static_audit_across_codebase() -> None:
     """Verify zero TODO/FIXME/NotImplementedError stubs across pkg/ns_rsi, bench, and viz."""
     targets = [
-        ROOT_DIR / "ns_rsi",
+        ROOT_DIR / "pkg" / "ns_rsi",
         ROOT_DIR / "bench",
         ROOT_DIR / "viz",
     ]

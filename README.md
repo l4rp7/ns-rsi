@@ -1,5 +1,17 @@
 # NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs
 
+
+## What's New in `v0.3.0` ("Apex")
+
+- **Dual-Space Invariance (`AnchorKLRegularizer`)**: CPU-stored top-$K$ Gen-0 Forward-KL trust region (`--kl-beta 0.05`) paired with Online Frequent-Directions activation null-space projection and post-`optimizer.step()` exact delta projection.
+- **Spectral-Entropy Dynamic Rank Allocation (`DynamicSpectralBudget`)**: Allocates per-layer protected ranks proportionally to each layer's Roy–Vetterli spectral effective rank while enforcing a permanent orthogonal plasticity floor.
+- **GRPO-Lite Verification Advantage Weighting (`VerificationAdvantageWeighter`)**: Weights verified self-play traces by inverse task difficulty $\times$ structural novelty ($1/\sqrt{c}$).
+- **Crash-Resumable Colab T4 / Kaggle T4x2 Harness (`--resume`)**: Atomic `resume_state.json` checkpointing after every completed arm (`notebooks/ns_rsi_v3_closed_loop_t4_kaggle.ipynb`).
+- **5-Seed × 8-Generation × 6-Arm Nonlinear PyTorch Statistical Proof (`bench/multi_seed_ablation.py`)**: `100.00%` held-out retention (`dNLL = +0.0001`), exact `0.00` subspace leakage, and `82.05%–85.75%` all-task continual skill (+42 to +72 pp over Naive STaR-LoRA, Experience Replay, v0.1 pre-AdamW, and O-LoRA; paired two-sided $t$-test $p \le 0.0011$). See [`docs/NS_RSI_v3_Technical_Report.pdf`](docs/NS_RSI_v3_Technical_Report.pdf).
+
+![NS-RSI v0.3.0 Multi-Seed Nonlinear Continual Ablation](assets/ns_rsi_v3_multiseed_hero.png)
+
+
 ## What's New in v0.2.0 (NS-RSI v2: Zero-Label Closed-Loop Recursive Self-Improvement)
 
 **NS-RSI v2** upgrades `ns-rsi` from single-step offline null-space projection to a **true zero-human-label, multi-generation closed-loop weight-rewriting engine** engineered for free **Colab T4 (15 GB)** and **Kaggle T4×2 (32 GB)** GPUs:
