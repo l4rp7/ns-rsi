@@ -1,5 +1,7 @@
 # NS-RSI: Null-Space Recursive Self-Improvement for Local, Dense & Sparse MoE LLMs
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25083205.svg)](https://doi.org/10.5281/zenodo.25083205) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![ORCID](https://img.shields.io/badge/ORCID-0009--0004--8376--4387-a6ce39.svg)](https://orcid.org/0009-0004-8376-4387)
+
 ## What's New in `v0.5.0` ("GGUF & Local Stack")
 
 - **Pure-Python GGUF v3 LoRA Exporter (`ns_rsi/gguf_export.py`):** Atomically exports verified `LoRA_live` checkpoints into spec-compliant GGUF v3 LoRA adapters (`general.type = "adapter"`, `adapter.type = "lora"`) loadable directly by **`llama.cpp`** (`llama-server --lora`) and **`ollama`** (`Modelfile ADAPTER`).
