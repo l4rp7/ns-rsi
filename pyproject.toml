@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ns-rsi"
-version = "0.6.1"
-description = "Null-Space Recursive Self-Improvement & Weight Space Programming for Dense, Sparse MoE, and Local LLMs"
+version = "0.7.0"
+description = "Null-Space Recursive Self-Improvement, Weight Space Programming, On-Policy Self-Distillation & SLR-Merge for Dense, Sparse MoE, and Local LLMs"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -16,6 +16,10 @@ keywords = [
     "recursive-self-improvement",
     "weight-space-programming",
     "null-space-projection",
+    "on-policy-self-distillation",
+    "slr-merge",
+    "soft-mtp",
+    "moe-sieve",
     "continual-learning",
     "mixture-of-experts",
     "gguf",
@@ -59,6 +63,7 @@ dev = [
 ns-rsi-serve = "ns_rsi.local_daemon:main"
 ns-rsi-export-gguf = "ns_rsi.gguf_export:main"
 ns-rsi-wsp = "ns_rsi.wsp:main"
+ns-rsi-merge = "ns_rsi.slr_merge:main"
 
 [project.urls]
 Homepage = "https://l4rp7.github.io/"

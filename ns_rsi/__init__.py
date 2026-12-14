@@ -1,19 +1,26 @@
 """NS-RSI: Null-Space Recursive Self-Improvement for Dense, Sparse MoE, and Local LLMs.
 
-v0.6 ("Null-Space Weight Space Programming") integrates closed-form orthogonal
-Weight Space Programming (`ns_rsi/wsp.py`) directly into NS-RSI:
-  - `NullSpaceWSPCompiler` & `CompiledWSPBank` (sequential QR-orthogonal multi-specialist
-    compilation sharing Frequent-Directions `U_ret` with `<1e-6` retention & cross-skill leak)
-  - Composable Weight-Space Skill Algebra (`+a +b -c`, signed `lora_B` suppression/unlearning)
-  - `WSPCircuitAtlas` & `compute_cidx_layer_weights` (`.cidx` sensitivity + MTP/nextn/router guards)
-  - `fold_wsp_into_fd_nullspace`, `warm_start_peft_lora`, `select_best_alpha`, portable `.npz`
-    pre-calibrated anchor packs, atomic GGUF v3 LoRA export, and CLI `ns-rsi-wsp`
+v0.7.0 ("Frontier Consumer-GPU Self-Distillation, SLR-Merge & MTP Alignment") adds
+five verified 2026 research engines designed for pure standalone GGUF + universal
+`.lora.gguf` post-training on 1x-2x consumer GPUs:
+  - Verified On-Policy Self-Distillation (`ns_rsi/self_distill.py`): OASIS shortest
+    verified scaffold (`arXiv:2609.37915`), DCE co-evolving zero-extra-VRAM teacher +
+    SRCL concise rewrites (`arXiv:2609.30652`), VOPD Rao-Blackwellized verifier
+    distillation (`arXiv:2611.30325`), and explicit guard against unverified forward-KL
+    collapse (`arXiv:2611.38946`).
+  - SLR-Merge Activation-Space Gram LoRA Merger (`ns_rsi/slr_merge.py` + `ns-rsi-merge`):
+    Gradient-free activation-space QR-SVD merging (`arXiv:2612.16644`) with float64
+    null-space retention projection (`arXiv:2511.11051`) and native GGUF v3 I/O.
+  - Soft-MTP & Two-Stage Frozen-Backbone MTP Drafter Alignment (`ns_rsi/mtp_align.py`):
+    1-line straight-through KL gradient recovery (`arXiv:2610.38331`) and frozen-backbone
+    MTP alignment (`arXiv:2611.25813`, `arXiv:2610.00888`) protecting speculative speed.
+  - MoE-Sieve Routing-Guided Hot-Expert Profiler (`ns_rsi/moe_sieve.py`, `arXiv:2603.24044`)
+    with explicit `gguf_trunk_only=True` safeguard for 3D-packed consumer GGUFs.
+  - R^3-LoRA Continual Rank-1 Direction Budget Manager (`ns_rsi/r3_budget.py`,
+    `arXiv:2612.15207`) for unbounded continual cycles without plasticity death.
 
-Fully backward-compatible with v0.1 (`NullSpaceProjector`, `GatedRollbackController`,
-`NSDenseRSIRunner`, `NSMoERSIRunner`), v0.2 (`NSRSIv2Engine`), v0.3 (`DynamicSpectralBudget`,
-`AnchorKLRegularizer`, `VerificationAdvantageWeighter`), v0.4 (`LocalRSIDaemon`,
-`ShadowAdapterManager`, `PowerSafeCheckpointManager`, `FailureMemory`, `ResourceGovernor`),
-and v0.5 (`export_lora_to_gguf`, `write_ollama_modelfile`).
+Fully backward-compatible with v0.1-v0.6 (`NullSpaceProjector`, `NSRSIv2Engine`,
+`LocalRSIDaemon`, `export_lora_to_gguf`, `NullSpaceWSPCompiler`).
 
 Author: Shlok Bendkule (l4rp7)
 ORCID: https://orcid.org/0009-0004-8376-4387
@@ -109,6 +116,7 @@ from ns_rsi.gguf_export import (
     export_lora_to_gguf,
     inspect_gguf_file,
     map_peft_key_to_gguf,
+    read_gguf_lora_tensors,
     write_ollama_modelfile,
 )
 from ns_rsi.wsp import (
@@ -128,8 +136,50 @@ from ns_rsi.wsp import (
     select_best_alpha,
     warm_start_peft_lora,
 )
+from ns_rsi.self_distill import (
+    DynamicCoEvolutionTeacher,
+    OASISDCEDistiller,
+    RolloutCandidate,
+    ScaffoldSelection,
+    SelfDistillConfig,
+    compute_clipped_kl_loss,
+    compute_srcl_concise_loss,
+    compute_vopd_loss,
+    format_privileged_teacher_prompt,
+    select_oasis_shortest_verified_scaffold,
+)
+from ns_rsi.slr_merge import (
+    SLRMergeReport,
+    collect_layer_input_grams,
+    slr_merge_adapters,
+    slr_merge_gguf_files,
+    slr_merge_layer_pair,
+)
+from ns_rsi.mtp_align import (
+    DEFAULT_MTP_NAME_PATTERNS,
+    MTPAcceptanceMetrics,
+    MTPAlignConfig,
+    TwoStageMTPAligner,
+    compute_expected_block_efficiency,
+    compute_soft_mtp_loss,
+    freeze_backbone_unfreeze_mtp,
+    measure_mtp_acceptance_rate,
+    soft_mtp_ce_gradient_hook,
+)
+from ns_rsi.moe_sieve import (
+    LayerRoutingStats,
+    MoESieveProfile,
+    MoESieveProfiler,
+    build_moe_sieve_target_regex,
+    select_hot_experts_from_counts,
+)
+from ns_rsi.r3_budget import (
+    R3AllocationPlan,
+    R3LoRABudgetManager,
+    RankDirectionSlot,
+)
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
@@ -175,6 +225,7 @@ __all__ = [
     "export_lora_to_gguf",
     "inspect_gguf_file",
     "map_peft_key_to_gguf",
+    "read_gguf_lora_tensors",
     "write_ollama_modelfile",
     "DynamicSpectralBudget",
     "LayerSpectralProfile",
@@ -210,4 +261,37 @@ __all__ = [
     "snapshot_model_state",
     "restore_model_state",
     "reset_optimizer_state",
+    # v0.7.0 Frontier Consumer-GPU Modules
+    "RolloutCandidate",
+    "ScaffoldSelection",
+    "SelfDistillConfig",
+    "select_oasis_shortest_verified_scaffold",
+    "format_privileged_teacher_prompt",
+    "compute_clipped_kl_loss",
+    "compute_vopd_loss",
+    "compute_srcl_concise_loss",
+    "DynamicCoEvolutionTeacher",
+    "OASISDCEDistiller",
+    "SLRMergeReport",
+    "slr_merge_layer_pair",
+    "slr_merge_adapters",
+    "collect_layer_input_grams",
+    "slr_merge_gguf_files",
+    "DEFAULT_MTP_NAME_PATTERNS",
+    "MTPAlignConfig",
+    "MTPAcceptanceMetrics",
+    "compute_soft_mtp_loss",
+    "soft_mtp_ce_gradient_hook",
+    "freeze_backbone_unfreeze_mtp",
+    "compute_expected_block_efficiency",
+    "measure_mtp_acceptance_rate",
+    "TwoStageMTPAligner",
+    "LayerRoutingStats",
+    "MoESieveProfile",
+    "select_hot_experts_from_counts",
+    "build_moe_sieve_target_regex",
+    "MoESieveProfiler",
+    "RankDirectionSlot",
+    "R3AllocationPlan",
+    "R3LoRABudgetManager",
 ]

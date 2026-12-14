@@ -1,9 +1,10 @@
-"""Pure-Python GGUF v3 LoRA Adapter Exporter & Ollama Modelfile Generator.
+"""Pure-Python GGUF v3 LoRA Adapter Exporter, Reader & Ollama Modelfile Generator.
 
 Converts NS-RSI `LoRA_live` checkpoints and Null-Space WSP LoRA states into
 spec-compliant GGUF v3 binary LoRA adapter files (`general.type = "adapter"`,
 `adapter.type = "lora"`) directly loadable by `llama.cpp` (`llama-server --lora`)
-and `ollama` (`Modelfile ADAPTER`).
+and `ollama` (`Modelfile ADAPTER`). Also provides pure-Python GGUF v3 tensor
+reading (`read_gguf_lora_tensors`) for `SLR-Merge` multi-adapter composition.
 
 Zero external dependencies beyond `numpy` (and optional `torch` for `.pt` loading).
 Writes atomically (`tmp -> fsync -> os.replace`) so power outages never leave
@@ -33,12 +34,36 @@ GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
 GGUF_DEFAULT_ALIGNMENT = 32
 
+GGUF_TYPE_UINT8 = 0
+GGUF_TYPE_INT8 = 1
+GGUF_TYPE_UINT16 = 2
+GGUF_TYPE_INT16 = 3
 GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_INT32 = 5
 GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL = 7
 GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
+GGUF_TYPE_UINT64 = 10
+GGUF_TYPE_INT64 = 11
+GGUF_TYPE_FLOAT64 = 12
 
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+
+_SCALAR_STRUCT_FMTS: Dict[int, str] = {
+    GGUF_TYPE_UINT8: "<B",
+    GGUF_TYPE_INT8: "<b",
+    GGUF_TYPE_UINT16: "<H",
+    GGUF_TYPE_INT16: "<h",
+    GGUF_TYPE_UINT32: "<I",
+    GGUF_TYPE_INT32: "<i",
+    GGUF_TYPE_FLOAT32: "<f",
+    GGUF_TYPE_BOOL: "<?",
+    GGUF_TYPE_UINT64: "<Q",
+    GGUF_TYPE_INT64: "<q",
+    GGUF_TYPE_FLOAT64: "<d",
+}
 
 _HF_TO_GGUF_PROJ: Dict[str, str] = {
     "self_attn.q_proj": "attn_q",
@@ -51,6 +76,8 @@ _HF_TO_GGUF_PROJ: Dict[str, str] = {
     "mlp.shared_expert.gate_proj": "ffn_gate_shexp",
     "mlp.shared_expert.up_proj": "ffn_up_shexp",
     "mlp.shared_expert.down_proj": "ffn_down_shexp",
+    "linear_attn.in_proj_qkv": "attn_qkv",
+    "linear_attn.in_proj_z": "attn_qkv_gate",
     "linear_attn.in_proj": "ssm_in",
     "linear_attn.out_proj": "ssm_out",
 }
@@ -59,7 +86,7 @@ _LAYER_RE = re.compile(
     r"layers\.(\d+)\.("
     r"self_attn\.[qkvo]_proj|"
     r"mlp\.(?:shared_expert\.)?(?:gate|up|down)_proj|"
-    r"linear_attn\.(?:in|out)_proj"
+    r"linear_attn\.(?:in_proj_qkv|in_proj_z|in_proj|out_proj)"
     r")\.(lora_[AB])"
 )
 
@@ -215,10 +242,8 @@ def export_lora_to_gguf(
     }
 
 
-def inspect_gguf_file(path: str | Path) -> Dict[str, Any]:
-    """Parse and validate a GGUF v3 binary file's header, metadata KV pairs, and tensor descriptors."""
-    p = Path(path)
-    data = p.read_bytes()
+def _parse_gguf_bytes(data: bytes) -> Dict[str, Any]:
+    """Parse a GGUF v3 byte buffer's header, metadata KV pairs, and tensor table."""
     pos = 0
 
     def _read(fmt: str):
@@ -235,6 +260,16 @@ def inspect_gguf_file(path: str | Path) -> Dict[str, Any]:
         pos += length
         return s
 
+    def _read_value(vtype: int) -> Any:
+        if vtype == GGUF_TYPE_STRING:
+            return _read_str()
+        if vtype in _SCALAR_STRUCT_FMTS:
+            return _read(_SCALAR_STRUCT_FMTS[vtype])[0]
+        if vtype == GGUF_TYPE_ARRAY:
+            elem_type, count = _read("<IQ")
+            return [_read_value(elem_type) for _ in range(count)]
+        raise ValueError(f"Unexpected GGUF metadata type {vtype}")
+
     magic = data[:4]
     pos = 4
     if magic != GGUF_MAGIC:
@@ -247,14 +282,7 @@ def inspect_gguf_file(path: str | Path) -> Dict[str, Any]:
     for _ in range(kv_count):
         k = _read_str()
         (vtype,) = _read("<I")
-        if vtype == GGUF_TYPE_STRING:
-            metadata[k] = _read_str()
-        elif vtype == GGUF_TYPE_UINT32:
-            (metadata[k],) = _read("<I")
-        elif vtype == GGUF_TYPE_FLOAT32:
-            (metadata[k],) = _read("<f")
-        else:
-            raise ValueError(f"Unexpected GGUF metadata type {vtype} for key {k}")
+        metadata[k] = _read_value(vtype)
 
     tensors: List[Dict[str, Any]] = []
     for _ in range(tensor_count):
@@ -264,7 +292,8 @@ def inspect_gguf_file(path: str | Path) -> Dict[str, Any]:
         ttype, toffset = _read("<IQ")
         tensors.append({"name": tname, "ggml_dims": dims, "ggml_type": ttype, "offset": toffset})
 
-    data_start = _align_up(pos, GGUF_DEFAULT_ALIGNMENT)
+    alignment = int(metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+    data_start = _align_up(pos, alignment)
     return {
         "valid": True,
         "version": version,
@@ -275,6 +304,50 @@ def inspect_gguf_file(path: str | Path) -> Dict[str, Any]:
         "data_start_offset": data_start,
         "file_size_bytes": len(data),
     }
+
+
+def inspect_gguf_file(path: str | Path) -> Dict[str, Any]:
+    """Parse and validate a GGUF v3 binary file's header, metadata KV pairs, and tensor descriptors."""
+    return _parse_gguf_bytes(Path(path).read_bytes())
+
+
+def read_gguf_lora_tensors(path: str | Path) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
+    """Read metadata and all F16/F32 tensors from a GGUF v3 LoRA adapter file.
+
+    Returns ``(metadata, tensors)`` where each tensor array is returned in standard
+    row-major NumPy shape ``tuple(reversed(ggml_dims))`` matching `export_lora_to_gguf`.
+    """
+    data = Path(path).read_bytes()
+    parsed = _parse_gguf_bytes(data)
+    data_start = int(parsed["data_start_offset"])
+
+    tensors: Dict[str, np.ndarray] = {}
+    for t in parsed["tensors"]:
+        ggml_type = int(t["ggml_type"])
+        if ggml_type == GGML_TYPE_F32:
+            np_dtype = np.dtype("<f4")
+        elif ggml_type == GGML_TYPE_F16:
+            np_dtype = np.dtype("<f2")
+        else:
+            raise ValueError(
+                f"Unsupported GGML tensor dtype {ggml_type} for LoRA tensor '{t['name']}'; "
+                "only F16 (1) and F32 (0) are supported."
+            )
+
+        shape = tuple(int(d) for d in reversed(t["ggml_dims"]))
+        numel = int(np.prod(shape)) if shape else 1
+        nbytes = numel * np_dtype.itemsize
+        start = data_start + int(t["offset"])
+        end = start + nbytes
+        if end > len(data):
+            raise ValueError(
+                f"Truncated GGUF tensor '{t['name']}': expected bytes [{start}, {end}), "
+                f"file size is {len(data)}."
+            )
+        arr = np.frombuffer(data, dtype=np_dtype, count=numel, offset=start).reshape(shape).copy()
+        tensors[str(t["name"])] = arr
+
+    return dict(parsed["metadata"]), tensors
 
 
 def write_ollama_modelfile(

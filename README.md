@@ -4,6 +4,22 @@
 
 > **Author:** [Shlok Bendkule](https://l4rp7.github.io/) · [ORCID `0009-0004-8376-4387`](https://orcid.org/0009-0004-8376-4387) · [Figshare Preprint DOI](https://doi.org/10.6084/m9.figshare.35308015)
 
+## What's New in `v0.7.0` ("Frontier Consumer-GPU Self-Distillation, SLR-Merge & MTP Alignment")
+
+Five verified 2026 research engines engineered specifically for **single/dual consumer GPUs (8–24 GB VRAM)** and **standalone drop-in GGUF + universal `.lora.gguf`** workflows (`llama.cpp`, Ollama, LM Studio):
+
+- **Verified On-Policy Self-Distillation (`ns_rsi/self_distill.py`):** Combines **OASIS** shortest-verified scaffold selection (`arXiv:2609.37915`), **DCE** zero-extra-VRAM co-evolving detached teacher + **SRCL** concise verified self-rewrites (`arXiv:2609.30652`), and **VOPD** Rao-Blackwellized verifier-projected distillation (`arXiv:2611.30325`), with a built-in safety guard blocking unverified forward-KL collapse (`arXiv:2611.38946`).
+- **SLR-Merge Activation-Space Gram LoRA Composer (`ns_rsi/slr_merge.py` + `ns-rsi-merge` CLI):** Gradient-free activation-space QR-SVD merging (`arXiv:2612.16644`) with optional float64 null-space retention projection (`<1e-13` leak, `arXiv:2511.11051`), pure-Python GGUF v3 LoRA reader (`read_gguf_lora_tensors`), and Qwen4 GDN key mappings (`attn_qkv`, `attn_qkv_gate`).
+- **Soft-MTP & Two-Stage Frozen-Backbone MTP Drafter Alignment (`ns_rsi/mtp_align.py`):** 1-line straight-through KL gradient recovery hook (`soft_mtp_ce_gradient_hook`, `arXiv:2610.38331`) + frozen-backbone `TwoStageMTPAligner` (`arXiv:2611.25813`, `arXiv:2610.00888`) to protect native speculative decoding (`nextn` / `blk.40`) acceptance rates after backbone LoRA fine-tuning.
+- **MoE-Sieve Routing-Guided Hot-Expert Profiler (`ns_rsi/moe_sieve.py`):** 1-pass gradient-free top-25% hot-expert router profiler (`arXiv:2603.24044`) emitting PEFT target regexes, with an explicit `gguf_trunk_only=True` safeguard for 3D-packed `IQ4_XS`/`IQ2_S` consumer GGUFs.
+- **R³-LoRA Continual Rank-1 Direction Budget Manager (`ns_rsi/r3_budget.py`):** Global retention, sensitivity-guided reallocation, dormancy expiry, and reactivation of rank-1 LoRA slots (`arXiv:2612.15207`) to prevent plasticity death across unbounded continual cycles.
+
+```bash
+# Merge multiple specialist .lora.gguf adapters via SLR-Merge + null-space retention guard
+ns-rsi-merge --lora dev.lora.gguf:1.0 --lora ui.lora.gguf:1.0 --lora agi.lora.gguf:1.0 \
+  --rank 48 --u-ret u_ret.npy --grams layer_grams.npz --out merged_r48.lora.gguf
+```
+
 ## What's New in `v0.6.0` ("Null-Space Weight Space Programming")
 
 - **Closed-Form Orthogonal Multi-Specialist WSP (`ns_rsi/wsp.py`):** Compiles verified contrast pairs directly into zero-gradient LoRA adapters strictly orthogonal both to the retention basis $U_{\text{ret}}$ (shared directly with `FrequentDirectionsNullSpace`) and across previously compiled specialists via sequential QR accumulation (`<1e-6` retention & cross-skill leakage).
@@ -198,7 +214,7 @@ If you use NS-RSI in your research, please cite `CITATION.cff`:
   title        = {NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs},
   year         = {2026},
   month        = dec,
-  version      = {0.1.0},
+  version      = {0.7.0},
   url          = {https://github.com/l4rp7/ns-rsi},
   note         = {ORCID: 0009-0004-8376-4387}
 }

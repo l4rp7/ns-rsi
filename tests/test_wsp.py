@@ -317,7 +317,7 @@ def test_wsp_cli_demo_and_compile(tmp_path: Path) -> None:
     )
     assert rc2 == 0
     assert inspect_gguf_file(out_p)["valid"] is True
-    assert ns_rsi.__version__ == "0.6.1"
+    assert ns_rsi.__version__ == "0.7.0"
 
 
 def test_pure_numpy_import_without_torch() -> None:
@@ -326,7 +326,7 @@ def test_pure_numpy_import_without_torch() -> None:
         "import sys; sys.modules['torch'] = None; "
         "import ns_rsi; "
         "from ns_rsi import NullSpaceWSPCompiler, WSPCircuitAtlas; "
-        "assert ns_rsi.__version__ == '0.6.1'"
+        "assert ns_rsi.__version__ == '0.7.0'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Pure-NumPy import failed: {proc.stderr}"

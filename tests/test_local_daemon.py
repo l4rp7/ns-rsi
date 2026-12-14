@@ -57,7 +57,7 @@ def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tu
 
 
 def test_v04_version_and_exports() -> None:
-    assert ns_rsi.__version__ == "0.6.1"
+    assert ns_rsi.__version__ == "0.7.0"
     for sym in [
         "PowerSafeCheckpointManager",
         "FailureMemory",
