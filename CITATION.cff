@@ -1,15 +1,15 @@
 cff-version: 1.2.0
 message: "If you use NS-RSI in your research or code, please cite it as below."
-title: "NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs"
+title: "NS-RSI: Null-Space Recursive Self-Improvement & Weight Space Programming for Dense and Sparse MoE LLMs"
 type: software
-version: "0.5.2"
-date-released: "2026-12-13"
+version: "0.6.0"
+date-released: "2026-12-14"
 license: MIT
 doi: "10.6084/m9.figshare.35308015"
 identifiers:
   - type: doi
     value: "10.6084/m9.figshare.35308015"
-    description: "Figshare Preprint v0.5.2"
+    description: "Figshare Preprint"
   - type: doi
     value: "10.5281/zenodo.25088715"
     description: "Zenodo Archive"
@@ -23,6 +23,7 @@ repository-code: "https://github.com/l4rp7/ns-rsi"
 url: "https://l4rp7.github.io/"
 keywords:
   - recursive-self-improvement
+  - weight-space-programming
   - null-space-projection
   - continual-learning
   - mixture-of-experts

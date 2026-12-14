@@ -4,6 +4,14 @@
 
 > **Author:** [Shlok Bendkule](https://l4rp7.github.io/) · [ORCID `0009-0004-8376-4387`](https://orcid.org/0009-0004-8376-4387) · [Figshare Preprint DOI](https://doi.org/10.6084/m9.figshare.35308015)
 
+## What's New in `v0.6.0` ("Null-Space Weight Space Programming")
+
+- **Closed-Form Orthogonal Multi-Specialist WSP (`ns_rsi/wsp.py`):** Compiles verified contrast pairs directly into zero-gradient LoRA adapters strictly orthogonal both to the retention basis $U_{\text{ret}}$ (shared directly with `FrequentDirectionsNullSpace`) and across previously compiled specialists via sequential QR accumulation (`<1e-6` retention & cross-skill leakage).
+- **Composable Weight-Space Skill Algebra (`+a +b -c`):** Amplify, omit, or suppress/unlearn behaviors in weight space (`{"reasoning": +1.0, "coding": +0.8, "sycophancy": -0.6}`) by flipping the sign on `lora_B` while keeping `lora_A` strictly inside $\operatorname{null}(U_{\text{ret}}^\top)$, guaranteeing $\Delta W \, U_{\text{ret}} = 0$.
+- **Circuit-Atlas (`.cidx`) Sensitivity & Safety Guardrails (`WSPCircuitAtlas`, `compute_cidx_layer_weights`):** Applies middle-late reasoning depth weighting + periodic full-attention boost for hybrid SSM/Attention MoE trunks while strictly excluding unused MTP/`nextn` heads (`blk.>=num_layers`), MoE router gates (`ffn_gate_inp`), embeddings, and 1D norm tensors.
+- **Generation-0.5 Warm-Start + Portable Anchor Packs + CLI (`ns-rsi-wsp`):** Warm-starts PyTorch PEFT LoRAs (`warm_start_peft_lora`), folds WSP subspaces back into `FrequentDirectionsNullSpace` (`fold_wsp_into_fd_nullspace`) so subsequent NS-RSI cycles never overwrite compiled skills, enforces retention-gated multi-alpha tournaments (`select_best_alpha`), saves/loads portable `.npz` pre-calibrated anchor packs, and exports atomic GGUF v3 LoRAs + Ollama `Modelfile`s (`ns-rsi-wsp demo` / `ns-rsi-wsp compile`).
+- **Pure-NumPy Core Fix:** Fixed an import-time `@torch.no_grad()` crash in `dual_space_regularizer.py` so `pip install ns-rsi` works cleanly in pure-NumPy environments without PyTorch installed.
+
 ## What's New in `v0.5.0` ("GGUF & Local Stack")
 
 - **Pure-Python GGUF v3 LoRA Exporter (`ns_rsi/gguf_export.py`):** Atomically exports verified `LoRA_live` checkpoints into spec-compliant GGUF v3 LoRA adapters (`general.type = "adapter"`, `adapter.type = "lora"`) loadable directly by **`llama.cpp`** (`llama-server --lora`) and **`ollama`** (`Modelfile ADAPTER`).

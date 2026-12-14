@@ -1,8 +1,9 @@
 """Pure-Python GGUF v3 LoRA Adapter Exporter & Ollama Modelfile Generator.
 
-Converts NS-RSI `LoRA_live` checkpoints into spec-compliant GGUF v3 binary LoRA
-adapter files (`general.type = "adapter"`, `adapter.type = "lora"`) directly
-loadable by `llama.cpp` (`llama-server --lora`) and `ollama` (`Modelfile ADAPTER`).
+Converts NS-RSI `LoRA_live` checkpoints and Null-Space WSP LoRA states into
+spec-compliant GGUF v3 binary LoRA adapter files (`general.type = "adapter"`,
+`adapter.type = "lora"`) directly loadable by `llama.cpp` (`llama-server --lora`)
+and `ollama` (`Modelfile ADAPTER`).
 
 Zero external dependencies beyond `numpy` (and optional `torch` for `.pt` loading).
 Writes atomically (`tmp -> fsync -> os.replace`) so power outages never leave
@@ -24,25 +25,21 @@ import numpy as np
 
 try:
     import torch
-except ImportError:  # pragma: no cover
+except Exception:  # pragma: no cover
     torch = None  # type: ignore
 
 
-# GGUF v3 constants (official ggml specification)
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
 GGUF_DEFAULT_ALIGNMENT = 32
 
-# GGUF metadata value types
 GGUF_TYPE_UINT32 = 4
 GGUF_TYPE_FLOAT32 = 6
 GGUF_TYPE_STRING = 8
 
-# GGML tensor element types
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 
-# HuggingFace / PEFT projection name -> llama.cpp GGUF tensor prefix
 _HF_TO_GGUF_PROJ: Dict[str, str] = {
     "self_attn.q_proj": "attn_q",
     "self_attn.k_proj": "attn_k",
@@ -51,23 +48,29 @@ _HF_TO_GGUF_PROJ: Dict[str, str] = {
     "mlp.gate_proj": "ffn_gate",
     "mlp.up_proj": "ffn_up",
     "mlp.down_proj": "ffn_down",
+    "mlp.shared_expert.gate_proj": "ffn_gate_shexp",
+    "mlp.shared_expert.up_proj": "ffn_up_shexp",
+    "mlp.shared_expert.down_proj": "ffn_down_shexp",
+    "linear_attn.in_proj": "ssm_in",
+    "linear_attn.out_proj": "ssm_out",
 }
 
 _LAYER_RE = re.compile(
-    r"layers\.(\d+)\.(self_attn\.[qkvo]_proj|mlp\.(?:gate|up|down)_proj)\.(lora_[AB])"
+    r"layers\.(\d+)\.("
+    r"self_attn\.[qkvo]_proj|"
+    r"mlp\.(?:shared_expert\.)?(?:gate|up|down)_proj|"
+    r"linear_attn\.(?:in|out)_proj"
+    r")\.(lora_[AB])"
 )
+
+_CANONICAL_GGUF_LORA_RE = re.compile(r"^blk\.\d+\.[A-Za-z0-9_.]+\.lora_[ab]$")
 
 
 def map_peft_key_to_gguf(key: str) -> str:
-    """Map a PEFT / HuggingFace LoRA state-dict key to llama.cpp GGUF LoRA naming.
+    """Map a PEFT / HuggingFace LoRA state-dict key to llama.cpp GGUF LoRA naming."""
+    if _CANONICAL_GGUF_LORA_RE.match(key):
+        return key
 
-    Examples:
-      `base_model.model.model.layers.0.self_attn.q_proj.lora_A.live.weight`
-        -> `blk.0.attn_q.weight.lora_a`
-      `base_model.model.model.layers.3.mlp.down_proj.lora_B.default.weight`
-        -> `blk.3.ffn_down.weight.lora_b`
-      `lora_A` (demo/custom) -> `ns_rsi.demo.weight.lora_a`
-    """
     m = _LAYER_RE.search(key)
     if m:
         layer_idx, proj, ab = m.group(1), m.group(2), m.group(3)
@@ -124,6 +127,7 @@ def export_lora_to_gguf(
     generation: int = 0,
     score: float = 0.0,
     kernel_sha256: str = "",
+    extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Atomically write a LoRA state dict to a spec-compliant GGUF v3 LoRA adapter file."""
     if dtype not in ("f16", "f32"):
@@ -135,14 +139,12 @@ def export_lora_to_gguf(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ggml_type = GGML_TYPE_F16 if dtype == "f16" else GGML_TYPE_F32
 
-    # Prepare aligned tensors
     tensor_entries: List[Tuple[str, np.ndarray, bytes]] = []
     for raw_key in sorted(lora_state.keys()):
         arr = _to_numpy(lora_state[raw_key], dtype=dtype)
         gguf_name = map_peft_key_to_gguf(raw_key)
         tensor_entries.append((gguf_name, arr, arr.tobytes(order="C")))
 
-    # Build metadata KV table
     kv_blobs = [
         _pack_kv_string("general.type", "adapter"),
         _pack_kv_string("general.architecture", str(architecture)),
@@ -155,15 +157,24 @@ def export_lora_to_gguf(
     ]
     if kernel_sha256:
         kv_blobs.append(_pack_kv_string("ns_rsi.kernel_sha256", str(kernel_sha256)))
+    if extra_metadata:
+        for k in sorted(extra_metadata.keys()):
+            v = extra_metadata[k]
+            if isinstance(v, bool):
+                kv_blobs.append(_pack_kv_string(str(k), "true" if v else "false"))
+            elif isinstance(v, int):
+                kv_blobs.append(_pack_kv_uint32(str(k), int(v)))
+            elif isinstance(v, float):
+                kv_blobs.append(_pack_kv_float32(str(k), float(v)))
+            else:
+                kv_blobs.append(_pack_kv_string(str(k), str(v)))
 
-    # Build header + KV + tensor info table
     header = GGUF_MAGIC + struct.pack("<IQQ", GGUF_VERSION, len(tensor_entries), len(kv_blobs))
     meta_bytes = b"".join(kv_blobs)
 
     tensor_info_parts: List[bytes] = []
     cur_data_offset = 0
     for name, arr, raw_bytes in tensor_entries:
-        # GGUF stores dimensions in GGML reversed order: ne[0] = innermost dim
         ggml_dims = tuple(reversed(arr.shape))
         info = _pack_string(name) + struct.pack("<I", len(ggml_dims))
         for d in ggml_dims:
@@ -175,7 +186,6 @@ def export_lora_to_gguf(
     prefix = header + meta_bytes + b"".join(tensor_info_parts)
     pad_to_data = _align_up(len(prefix), GGUF_DEFAULT_ALIGNMENT) - len(prefix)
 
-    # Atomic write: tmp -> flush -> fsync -> os.replace
     tmp_path = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}"
     with tmp_path.open("wb") as f:
         f.write(prefix)
@@ -295,13 +305,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="ns-rsi-export-gguf",
         description="Export an NS-RSI LoRA checkpoint to a GGUF v3 LoRA adapter for llama.cpp & Ollama.",
     )
-    parser.add_argument("--state-dir", type=str, required=True, help="NS-RSI daemon state directory.")
-    parser.add_argument("--checkpoint-id", type=str, default=None, help="Optional checkpoint ID (defaults to active/best).")
-    parser.add_argument("--out", type=str, default="./ns_rsi_latest.gguf", help="Output .gguf path.")
-    parser.add_argument("--arch", type=str, default="qwen2", help="GGUF architecture (e.g. qwen2, llama, mistral).")
+    parser.add_argument("--state-dir", type=str, required=True)
+    parser.add_argument("--checkpoint-id", type=str, default=None)
+    parser.add_argument("--out", type=str, default="./ns_rsi_latest.gguf")
+    parser.add_argument("--arch", type=str, default="qwen2")
     parser.add_argument("--lora-alpha", type=float, default=16.0)
     parser.add_argument("--dtype", choices=["f16", "f32"], default="f16")
-    parser.add_argument("--ollama-base", type=str, default=None, help="If set, also write an Ollama Modelfile using this base model.")
+    parser.add_argument("--ollama-base", type=str, default=None)
     args = parser.parse_args(argv)
 
     from ns_rsi.checkpoint_manager import PowerSafeCheckpointManager

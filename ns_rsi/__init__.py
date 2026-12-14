@@ -1,16 +1,19 @@
 """NS-RSI: Null-Space Recursive Self-Improvement for Dense, Sparse MoE, and Local LLMs.
 
-v0.4 ("Local Daemon") adds a production-grade consumer-PC Local RSI Daemon on top of
-v0.3's Apex engine:
-  - ShadowAdapterManager & LocalRSIDaemon (dual-buffer LoRA_live / LoRA_shadow <5ms hot-swap)
-  - PowerSafeCheckpointManager & CheckpointRecord (atomic fsync + SHA-256 + ring-buffer quota)
-  - FailureMemory, compute_contrastive_failure_loss & MetaRSIEvolver (contrastive rollback + Immutable Kernel)
-  - ResourceGovernor (idle-grace, GPU thermal throttle, VRAM headroom)
-  - Zero-dependency OpenAI-compatible HTTP server (`create_http_server`, CLI `ns-rsi-serve`)
+v0.6 ("Null-Space Weight Space Programming") integrates closed-form orthogonal
+Weight Space Programming (`ns_rsi/wsp.py`) directly into NS-RSI:
+  - `NullSpaceWSPCompiler` & `CompiledWSPBank` (sequential QR-orthogonal multi-specialist
+    compilation sharing Frequent-Directions `U_ret` with `<1e-6` retention & cross-skill leak)
+  - Composable Weight-Space Skill Algebra (`+a +b -c`, signed `lora_B` suppression/unlearning)
+  - `WSPCircuitAtlas` & `compute_cidx_layer_weights` (`.cidx` sensitivity + MTP/nextn/router guards)
+  - `fold_wsp_into_fd_nullspace`, `warm_start_peft_lora`, `select_best_alpha`, portable `.npz`
+    pre-calibrated anchor packs, atomic GGUF v3 LoRA export, and CLI `ns-rsi-wsp`
 
 Fully backward-compatible with v0.1 (`NullSpaceProjector`, `GatedRollbackController`,
-`NSDenseRSIRunner`, `NSMoERSIRunner`), v0.2 (`NSRSIv2Engine`), and v0.3 (`DynamicSpectralBudget`,
-`AnchorKLRegularizer`, `VerificationAdvantageWeighter`).
+`NSDenseRSIRunner`, `NSMoERSIRunner`), v0.2 (`NSRSIv2Engine`), v0.3 (`DynamicSpectralBudget`,
+`AnchorKLRegularizer`, `VerificationAdvantageWeighter`), v0.4 (`LocalRSIDaemon`,
+`ShadowAdapterManager`, `PowerSafeCheckpointManager`, `FailureMemory`, `ResourceGovernor`),
+and v0.5 (`export_lora_to_gguf`, `write_ollama_modelfile`).
 
 Author: Shlok Bendkule (l4rp7)
 ORCID: https://orcid.org/0009-0004-8376-4387
@@ -102,15 +105,30 @@ from ns_rsi.local_daemon import (
     ShadowEvalMetrics,
     create_http_server,
 )
-
 from ns_rsi.gguf_export import (
     export_lora_to_gguf,
     inspect_gguf_file,
     map_peft_key_to_gguf,
     write_ollama_modelfile,
 )
+from ns_rsi.wsp import (
+    AlphaSweepCandidate,
+    AlphaTournamentResult,
+    CompiledWSPBank,
+    NullSpaceWSPCompiler,
+    SpecialistSubspace,
+    WSPCircuitAtlas,
+    WSPTrunkTensor,
+    compute_cidx_layer_weights,
+    compute_retention_basis,
+    fold_wsp_into_fd_nullspace,
+    is_safe_trunk_tensor,
+    project_orthogonal,
+    select_best_alpha,
+    warm_start_peft_lora,
+)
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
@@ -118,7 +136,20 @@ __all__ = [
     "GenerationStepReport",
     "atomic_write_json",
     "append_jsonl",
-    # v0.4 Local Daemon exports
+    "AlphaSweepCandidate",
+    "AlphaTournamentResult",
+    "CompiledWSPBank",
+    "NullSpaceWSPCompiler",
+    "SpecialistSubspace",
+    "WSPCircuitAtlas",
+    "WSPTrunkTensor",
+    "compute_cidx_layer_weights",
+    "compute_retention_basis",
+    "fold_wsp_into_fd_nullspace",
+    "is_safe_trunk_tensor",
+    "project_orthogonal",
+    "select_best_alpha",
+    "warm_start_peft_lora",
     "CheckpointRecord",
     "PowerSafeCheckpointManager",
     "FailureEpisode",
@@ -139,12 +170,10 @@ __all__ = [
     "ShadowAdapterManager",
     "LocalRSIDaemon",
     "create_http_server",
-    # v0.5 GGUF / Ollama exports
     "export_lora_to_gguf",
     "inspect_gguf_file",
     "map_peft_key_to_gguf",
     "write_ollama_modelfile",
-    # v0.3 exports
     "DynamicSpectralBudget",
     "LayerSpectralProfile",
     "compute_effective_rank",
@@ -152,7 +181,6 @@ __all__ = [
     "AnchorLogitSnapshot",
     "VerificationAdvantageWeighter",
     "WeightedTrace",
-    # v0.1 exports (backward-compatible)
     "NullSpaceProjector",
     "GatedRollbackController",
     "RetentionMetrics",
@@ -164,7 +192,6 @@ __all__ = [
     "DenseRSIConfig",
     "DenseNullSpaceHookManager",
     "NSDenseRSIRunner",
-    # v0.2 exports
     "FoldRecord",
     "FrequentDirectionsNullSpace",
     "FrequentDirectionsHookManager",

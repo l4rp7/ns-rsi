@@ -21,7 +21,7 @@ try:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-except ImportError:  # pragma: no cover
+except Exception:  # pragma: no cover
     torch = None  # type: ignore
     nn = None  # type: ignore
     F = None  # type: ignore
@@ -36,22 +36,13 @@ def _require_torch() -> None:
 class AnchorLogitSnapshot:
     """Compact Gen-0 logit snapshot for a single anchor batch (CPU-stored for zero VRAM tax)."""
 
-    input_ids: Any  # torch.Tensor
-    top_indices: Any  # torch.LongTensor of shape (..., top_k)
-    top_log_probs: Any  # torch.FloatTensor of shape (..., top_k)
+    input_ids: Any
+    top_indices: Any
+    top_log_probs: Any
 
 
 class AnchorKLRegularizer:
-    """Lightweight top-K Forward-KL trust-region regularizer against Gen-0 anchor logits.
-
-    Captures only the top-K Gen-0 log-probabilities on a small retention anchor set
-    (stored on CPU to keep T4 VRAM overhead near zero) and computes:
-
-        L_KL = beta * E_{x in anchors}[ sum_{v in topK(p0)} p0(v|x) * (log p0(v|x) - log p_theta(v|x)) ]
-
-    Paired with Frequent-Directions input-space null-space projection, this forms
-    NS-RSI v0.3.0's Dual-Space Invariance guarantee (linear input-space + nonlinear output-space).
-    """
+    """Lightweight top-K Forward-KL trust-region regularizer against Gen-0 anchor logits."""
 
     def __init__(
         self,
@@ -72,7 +63,6 @@ class AnchorKLRegularizer:
         self.snapshots: List[AnchorLogitSnapshot] = []
         self._cursor: int = 0
 
-    @torch.no_grad()
     def capture_gen0_anchors(
         self,
         model: "nn.Module",
@@ -86,33 +76,31 @@ class AnchorKLRegularizer:
         was_training = model.training
         model.eval()
 
-        for batch in batches:
-            x = batch[0] if isinstance(batch, (tuple, list)) else batch
-            if device is not None:
-                x_dev = x.to(device)
-            else:
-                x_dev = x
+        with torch.no_grad():
+            for batch in batches:
+                x = batch[0] if isinstance(batch, (tuple, list)) else batch
+                x_dev = x.to(device) if device is not None else x
 
-            if x_dev.dtype in (torch.int32, torch.int64):
-                out = model(input_ids=x_dev)
-                logits = out["logits"] if isinstance(out, dict) else (out.logits if hasattr(out, "logits") else out)
-            else:
-                out = model(x_dev)
-                logits = out["logits"] if isinstance(out, dict) else (out.logits if hasattr(out, "logits") else out)
+                if x_dev.dtype in (torch.int32, torch.int64):
+                    out = model(input_ids=x_dev)
+                    logits = out["logits"] if isinstance(out, dict) else (out.logits if hasattr(out, "logits") else out)
+                else:
+                    out = model(x_dev)
+                    logits = out["logits"] if isinstance(out, dict) else (out.logits if hasattr(out, "logits") else out)
 
-            logits_f = logits.float() / self.temperature
-            vocab_dim = logits_f.shape[-1]
-            k = min(self.top_k, vocab_dim)
-            log_probs = F.log_softmax(logits_f, dim=-1)
-            top_lp, top_idx = torch.topk(log_probs, k=k, dim=-1)
+                logits_f = logits.float() / self.temperature
+                vocab_dim = logits_f.shape[-1]
+                k = min(self.top_k, vocab_dim)
+                log_probs = F.log_softmax(logits_f, dim=-1)
+                top_lp, top_idx = torch.topk(log_probs, k=k, dim=-1)
 
-            self.snapshots.append(
-                AnchorLogitSnapshot(
-                    input_ids=x.detach().cpu(),
-                    top_indices=top_idx.detach().cpu(),
-                    top_log_probs=top_lp.detach().cpu(),
+                self.snapshots.append(
+                    AnchorLogitSnapshot(
+                        input_ids=x.detach().cpu(),
+                        top_indices=top_idx.detach().cpu(),
+                        top_log_probs=top_lp.detach().cpu(),
+                    )
                 )
-            )
 
         if was_training:
             model.train()
@@ -150,7 +138,6 @@ class AnchorKLRegularizer:
             cur_logits = (logits.float() / self.temperature).gather(-1, top_idx)
             cur_lp_norm = F.log_softmax(cur_logits, dim=-1)
 
-            # Re-normalize both ref and cur over top-K support so KL(p0 || p_theta) == 0 iff identical
             ref_p = F.softmax(ref_lp, dim=-1)
             ref_lp_norm = F.log_softmax(ref_lp, dim=-1)
             kl_per_pos = (ref_p * (ref_lp_norm - cur_lp_norm)).sum(dim=-1).clamp_min(0.0)
@@ -172,19 +159,7 @@ class WeightedTrace:
 
 
 class VerificationAdvantageWeighter:
-    """GRPO-Lite inverse-difficulty x diversity advantage weighter for verified self-play traces.
-
-    For each verified trace j from task t (with empirical pass rate p_t in (0, 1] and
-    canonical signature frequency c(s_{t,j}) >= 1):
-
-        raw_w = (1.0 - p_t + difficulty_eps) / sqrt(c(s_{t,j}))
-        w     = clip(raw_w, min_weight, max_weight)
-        w_norm = w / mean(w)
-
-    Harder tasks (low p_t) and structurally novel verified traces (low c) receive higher
-    gradient weight, while trivial tasks (p_t = 1.0) and duplicate solution templates are
-    downweighted to prevent mode collapse and overfitting on small self-play batches.
-    """
+    """GRPO-Lite inverse-difficulty x diversity advantage weighter for verified self-play traces."""
 
     def __init__(
         self,
