@@ -4,7 +4,7 @@
 
 > **Author:** [Shlok Bendkule](https://l4rp7.github.io/) · [ORCID `0009-0004-8376-4387`](https://orcid.org/0009-0004-8376-4387) · [Figshare Preprint DOI](https://doi.org/10.6084/m9.figshare.35308015)
 
-## What's New in `v0.7.0` ("Frontier Consumer-GPU Self-Distillation, SLR-Merge & MTP Alignment")
+## What's New in `v0.7.1` ("Frontier Consumer-GPU Self-Distillation, SLR-Merge & MTP Alignment")
 
 Five verified 2026 research engines engineered specifically for **single/dual consumer GPUs (8–24 GB VRAM)** and **standalone drop-in GGUF + universal `.lora.gguf`** workflows (`llama.cpp`, Ollama, LM Studio):
 
@@ -214,7 +214,7 @@ If you use NS-RSI in your research, please cite `CITATION.cff`:
   title        = {NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs},
   year         = {2026},
   month        = dec,
-  version      = {0.7.0},
+  version      = {0.7.1},
   url          = {https://github.com/l4rp7/ns-rsi},
   note         = {ORCID: 0009-0004-8376-4387}
 }

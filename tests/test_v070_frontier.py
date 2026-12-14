@@ -319,14 +319,15 @@ def test_gguf_v3_reader_qwen4_gdn_keys_and_slr_merge_cli(tmp_path: Path) -> None
     assert rc == 0 and merged_out.exists()
     info = inspect_gguf_file(merged_out)
     assert info["metadata"]["general.architecture"] == "qwen4exp"
-    assert info["metadata"]["ns_rsi.merge_method"] == "slr_merge_v0.7.0"
+    assert info["metadata"]["ns_rsi.merge_method"] == "slr_merge_v0.7.1"
     assert info["metadata"]["adapter.lora.alpha"] == pytest.approx(8.0)
 
     _, merged_tensors = read_gguf_lora_tensors(merged_out)
     A_m = merged_tensors["blk.0.attn_qkv.weight.lora_a"].astype(np.float64)
     B_m = merged_tensors["blk.0.attn_qkv.weight.lora_b"].astype(np.float64)
     assert float(np.linalg.norm(A_m @ u_ret)) < 1e-5
-    assert float(np.linalg.norm(u_ret.T @ B_m)) < 1e-5
+    # Default project_output=False preserves output-space expressivity on square layers
+    assert float(np.linalg.norm((B_m @ A_m) @ u_ret)) < 1e-5
 
     # Direct Python helper check
     merged_out2 = tmp_path / "merged2.lora.gguf"
@@ -552,12 +553,12 @@ def test_r3_lora_retention_reallocation_dormancy_and_reactivation() -> None:
 
 
 def test_v070_version_and_pure_numpy_imports() -> None:
-    assert ns_rsi.__version__ == "0.7.0"
+    assert ns_rsi.__version__ == "0.7.1"
     code = (
         "import sys; sys.modules['torch'] = None; "
         "import ns_rsi; "
         "from ns_rsi import slr_merge_layer_pair, R3LoRABudgetManager, read_gguf_lora_tensors; "
-        "assert ns_rsi.__version__ == '0.7.0'"
+        "assert ns_rsi.__version__ == '0.7.1'"
     )
     res = subprocess.run(
         [sys.executable, "-c", code],
@@ -567,3 +568,166 @@ def test_v070_version_and_pure_numpy_imports() -> None:
         check=False,
     )
     assert res.returncode == 0, f"Pure-NumPy import failed: {res.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 7. v0.7.1 Audit Regression Tests (All 4 Live-GPU Bugs Fixed)
+# ---------------------------------------------------------------------------
+
+
+def test_v071_r3_reactivation_breaks_saddle_point_in_nullspace_and_folds_inactive() -> None:
+    rng = np.random.default_rng(71)
+    d_in, d_out, rank = 24, 16, 6
+    A = rng.normal(size=(rank, d_in))
+    B = rng.normal(size=(d_out, rank))
+    U_ret, _ = np.linalg.qr(rng.normal(size=(d_in, 5)), mode="reduced")
+
+    W_full = B @ A
+    delta_folded, A_kept, B_kept = R3LoRABudgetManager.fold_inactive_slots_to_delta(A, B, [0, 1], scale=1.0)
+    assert np.allclose(delta_folded + B_kept @ A_kept, W_full, atol=1e-12)
+    assert np.all(A_kept[2:, :] == 0.0) and np.all(B_kept[:, 2:] == 0.0)
+
+    A_pres, B_pres = R3LoRABudgetManager.apply_plan_to_lora_factors(
+        A, B, [0, 1], zero_inactive=False, auto_reinit_zero_active=False
+    )
+    assert np.allclose(B_pres @ A_pres, W_full, atol=1e-12)
+
+    A_react, B_react = R3LoRABudgetManager.apply_plan_to_lora_factors(
+        A_kept,
+        B_kept,
+        active_indices=[0, 1, 2, 3],
+        reactivated_indices=[2, 3],
+        u_ret=U_ret,
+        rng=np.random.default_rng(99),
+    )
+    assert float(np.linalg.norm(A_react[2, :])) > 0.1
+    assert float(np.linalg.norm(A_react[3, :])) > 0.1
+    assert np.all(B_react[:, [2, 3]] == 0.0)
+    assert np.allclose(B_react @ A_react, B_kept @ A_kept, atol=1e-12)
+    assert float(np.linalg.norm(A_react[[2, 3], :] @ U_ret)) < 1e-13
+
+    A_t = torch.tensor(A_react, dtype=torch.float32, requires_grad=True)
+    B_t = torch.tensor(B_react, dtype=torch.float32, requires_grad=True)
+    x = torch.randn(4, d_in)
+    y = (x @ A_t.T) @ B_t.T
+    loss = (y ** 2).sum()
+    loss.backward()
+    assert B_t.grad is not None
+    assert float(B_t.grad[:, 2].norm()) > 1e-4
+    assert float(B_t.grad[:, 3].norm()) > 1e-4
+
+
+def test_v071_vopd_large_vocab_stability_no_blowup_or_mode_collapse() -> None:
+    torch.manual_seed(71)
+    V = 50000
+    s_logits = torch.full((1, 2, V), -12.0)
+    s_logits[..., :10] = torch.tensor([2.5, 2.0, 1.5, 1.0, 0.5, 0.2, 0.0, -0.5, -1.0, -1.5])
+    t_logits = torch.full((1, 2, V), -12.0)
+    t_logits[..., 1:11] = torch.tensor([2.8, 2.1, 1.4, 0.9, 0.6, 0.3, 0.0, -0.4, -0.8, -1.2])
+    s_logits[..., 49999] = -18.0
+    t_logits[..., 49999] = -6.0
+
+    s_param = s_logits.clone().requires_grad_(True)
+    mask = torch.ones(1, 2)
+    adv = torch.tensor([3.0])
+    opt = torch.optim.Adam([s_param], lr=0.1)
+
+    for _ in range(15):
+        opt.zero_grad()
+        loss, stats = compute_vopd_loss(s_param, t_logits, mask, adv, beta=0.8, clip_kappa=10.0)
+        assert torch.isfinite(loss) and float(loss.detach()) >= 0.0
+        loss.backward()
+        assert s_param.grad is not None and torch.isfinite(s_param.grad).all()
+        assert float(s_param.grad[..., 49999].abs().max()) < 1e-2
+        opt.step()
+
+    probs_after = F.softmax(s_param.detach(), dim=-1)
+    assert float(probs_after[..., 49999].max()) < 1e-2
+    assert float(probs_after[..., :11].sum(dim=-1).mean()) > 0.95
+    assert "vopd_mean_eta" in stats
+
+
+def test_v071_slr_merge_joint_nullspace_honest_metrics_square_layer_and_rslora() -> None:
+    rng = np.random.default_rng(71)
+    d = 24
+    scales = np.array([8.0] * 6 + [0.1] * (d - 6), dtype=np.float64)
+    X_cal = rng.normal(size=(200, d)) * scales[None, :]
+    G = (X_cal.T @ X_cal) / X_cal.shape[0]
+    U_ret, _ = np.linalg.qr(rng.normal(size=(d, 4)), mode="reduced")
+
+    A1 = rng.normal(size=(16, d))
+    B1 = rng.normal(size=(d, 16))
+    A2 = rng.normal(size=(8, d))
+    B2 = rng.normal(size=(d, 8))
+    W_true = B1 @ A1 + 0.5 * (B2 @ A2)
+
+    A_m, B_m, m = slr_merge_layer_pair(
+        [(A1, B1, 1.0), (A2, B2, 0.5)],
+        target_rank=8,
+        input_gram=G,
+        u_ret=U_ret,
+        project_output=False,
+    )
+    W_hat = B_m @ A_m
+    G_reg = 0.5 * (G + G.T) + max(1e-6 * max(float(np.trace(G)) / d, 1.0), 1e-10) * np.eye(d)
+    ev, ec = np.linalg.eigh(G_reg)
+    G_sqrt = (ec * np.sqrt(ev)[None, :]) @ ec.T
+    true_wt_err = float(np.linalg.norm(W_true - W_hat) / np.linalg.norm(W_true))
+    true_act_err = float(np.linalg.norm((W_true - W_hat) @ G_sqrt) / np.linalg.norm(W_true @ G_sqrt))
+    assert m["weight_rel_err"] == pytest.approx(true_wt_err, rel=1e-6, abs=1e-8)
+    assert m["activation_rel_err"] == pytest.approx(true_act_err, rel=1e-6, abs=1e-8)
+    assert m["retention_leak"] < 1e-13
+    assert float(np.linalg.norm(W_hat @ U_ret)) < 1e-11
+    assert float(np.linalg.norm(U_ret.T @ B_m)) > 1e-2
+
+    A_po, B_po, m_po = slr_merge_layer_pair(
+        [(A1, B1, 1.0), (A2, B2, 0.5)],
+        target_rank=8,
+        input_gram=G,
+        u_ret=U_ret,
+        project_output=True,
+    )
+    assert m_po["retention_leak"] < 1e-13
+    assert float(np.linalg.norm(U_ret.T @ B_po)) < 1e-11
+
+    sd_rs = {"blk.0.attn_q.weight.lora_a": A1, "blk.0.attn_q.weight.lora_b": B1}
+    merged_rs, _ = slr_merge_adapters([(sd_rs, 32.0, 1.0)], target_rank=16, use_rslora=True)
+    merged_std, _ = slr_merge_adapters([(sd_rs, 32.0, 1.0)], target_rank=16, use_rslora=False)
+    W_rs = merged_rs["blk.0.attn_q.weight.lora_b"].astype(np.float64) @ merged_rs["blk.0.attn_q.weight.lora_a"].astype(np.float64)
+    W_std = merged_std["blk.0.attn_q.weight.lora_b"].astype(np.float64) @ merged_std["blk.0.attn_q.weight.lora_a"].astype(np.float64)
+    assert np.allclose(W_rs, (32.0 / 4.0) * (B1 @ A1), atol=1e-4)
+    assert np.allclose(W_std, (32.0 / 16.0) * (B1 @ A1), atol=1e-4)
+    assert np.allclose(W_rs, 4.0 * W_std, atol=1e-4)
+
+
+def test_v071_soft_mtp_hook_ignore_index_minus_100_and_zero_one_hot() -> None:
+    import inspect
+    from ns_rsi import mtp_align
+
+    src = inspect.getsource(mtp_align.soft_mtp_ce_gradient_hook)
+    assert "scatter_add_" in src and "one_hot" not in src
+
+    torch.manual_seed(71)
+    B, T, V = 2, 6, 19
+    mtp_base = torch.randn(B, T, V)
+    ntp_logits = torch.randn(B, T, V)
+    targets = torch.randint(1, V, (B, T))
+    targets[0, :2] = -100
+    targets[1, 4:] = -100
+
+    z_kl = mtp_base.clone().requires_grad_(True)
+    loss_kl, stats_kl = compute_soft_mtp_loss(
+        z_kl, ntp_logits, mask=None, target_ids=targets, temperature=1.0, hard_ce_mix=0.0, ignore_index=-100
+    )
+    loss_kl.backward()
+    assert stats_kl["active_tokens"] == 8.0
+
+    z_ce = mtp_base.clone().requires_grad_(True)
+    soft_mtp_ce_gradient_hook(z_ce, ntp_logits, targets, mask=None, ignore_index=-100)
+    loss_ce = F.cross_entropy(z_ce.reshape(-1, V), targets.reshape(-1), ignore_index=-100)
+    loss_ce.backward()
+
+    assert z_kl.grad is not None and z_ce.grad is not None
+    assert torch.allclose(z_kl.grad, z_ce.grad, atol=1e-5, rtol=1e-5)
+    assert torch.all(z_ce.grad[0, :2, :] == 0.0)
+    assert torch.all(z_ce.grad[1, 4:, :] == 0.0)

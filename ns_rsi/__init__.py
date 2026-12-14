@@ -1,6 +1,6 @@
 """NS-RSI: Null-Space Recursive Self-Improvement for Dense, Sparse MoE, and Local LLMs.
 
-v0.7.0 ("Frontier Consumer-GPU Self-Distillation, SLR-Merge & MTP Alignment") adds
+v0.7.1 ("Frontier Consumer-GPU Self-Distillation, SLR-Merge & MTP Alignment") adds
 five verified 2026 research engines designed for pure standalone GGUF + universal
 `.lora.gguf` post-training on 1x-2x consumer GPUs:
   - Verified On-Policy Self-Distillation (`ns_rsi/self_distill.py`): OASIS shortest
@@ -179,7 +179,7 @@ from ns_rsi.r3_budget import (
     RankDirectionSlot,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 __all__ = [
     "__version__",

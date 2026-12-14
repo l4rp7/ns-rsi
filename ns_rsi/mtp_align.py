@@ -1,4 +1,4 @@
-"""Soft-MTP & Two-Stage Frozen-Backbone MTP Drafter Alignment for NS-RSI v0.7.0.
+"""Soft-MTP & Two-Stage Frozen-Backbone MTP Drafter Alignment for NS-RSI v0.7.1.
 
 Prevents the severe speculative-decoding acceptance-rate regression observed when
 fine-tuning a target LLM backbone while leaving its native Multi-Token Prediction
@@ -11,6 +11,10 @@ fine-tuning a target LLM backbone while leaving its native Multi-Token Predictio
      lower SNR). `compute_soft_mtp_loss` and `soft_mtp_ce_gradient_hook` recover the
      pure KL self-distillation gradient ``(p_mtp - sg(p_ntp))`` cleanly, compatible
      with standard and fused cross-entropy kernels.
+     (v0.7.1: uses zero-allocation in-place ``scatter_add_`` on ``p_ntp`` instead of
+     materializing a ``[B, T, V]`` ``F.one_hot`` tensor, saving ~2 GB VRAM at
+     ``T=2048, V=248k``, and automatically masks HuggingFace ``ignore_index=-100``
+     labels so token 0's gradient is never corrupted.)
   2. Two-Stage Frozen-Backbone MTP Alignment (`arXiv:2611.25813`, `arXiv:2610.00888`):
      Freezes 100% of backbone parameters and trains ONLY the lightweight 1-layer MTP
      drafter on backbone-generated CoT trajectories, recovering >=96% of speculative
@@ -49,7 +53,7 @@ class MTPAlignConfig:
     """Configuration for Two-Stage Frozen-Backbone Soft-MTP Drafter Alignment."""
 
     temperature: float = 1.0
-    hard_ce_mix: float = 0.0  # Pure Soft-MTP KL by default (arXiv:2610.38331)
+    hard_ce_mix: float = 0.0
     learning_rate: float = 1e-4
     max_grad_norm: float = 1.0
     mtp_name_patterns: Tuple[str, ...] = DEFAULT_MTP_NAME_PATTERNS
@@ -61,7 +65,7 @@ class MTPAcceptanceMetrics:
 
     top1_acceptance_rate: float
     top5_acceptance_rate: float
-    expected_block_efficiency: float  # beta = 1 + alpha + alpha^2 + ... (K-step lookahead)
+    expected_block_efficiency: float
     mean_kl_to_ntp: float
     tokens_evaluated: int
 
@@ -79,13 +83,9 @@ def compute_soft_mtp_loss(
     target_ids: Optional["torch.Tensor"] = None,
     temperature: float = 1.0,
     hard_ce_mix: float = 0.0,
+    ignore_index: int = -100,
 ) -> Tuple["torch.Tensor", Dict[str, float]]:
-    """Compute Soft-MTP KL self-distillation loss from detached NTP logits (`arXiv:2610.38331`).
-
-    The gradient w.r.t. ``mtp_logits`` at ``temperature=1.0, hard_ce_mix=0.0`` is
-    exactly ``(softmax(mtp_logits) - sg(softmax(ntp_logits))) / N``, completely removing
-    the noisy hard-label residual ``(p_ntp - e_y)``.
-    """
+    """Compute Soft-MTP KL self-distillation loss from detached NTP logits (`arXiv:2610.38331`)."""
     _require_torch()
     if mtp_logits.shape != ntp_logits.shape:
         raise ValueError(
@@ -98,13 +98,16 @@ def compute_soft_mtp_loss(
     ntp_logp = F.log_softmax(ntp_logits.detach().float() / temperature, dim=-1)
     ntp_p = ntp_logp.exp()
 
-    # Exact forward KL D_KL(sg(p_ntp) || p_mtp)
     per_tok_kl = (ntp_p * (ntp_logp - mtp_logp)).sum(dim=-1)
 
     if mask is not None:
         m = mask.to(device=mtp_logits.device, dtype=torch.float32)
     else:
         m = torch.ones(mtp_logits.shape[:-1], device=mtp_logits.device, dtype=torch.float32)
+
+    if target_ids is not None:
+        valid_mask = (target_ids.to(device=mtp_logits.device) != int(ignore_index)).to(dtype=torch.float32)
+        m = m * valid_mask
 
     denom = m.sum().clamp_min(1.0)
     kl_loss = (per_tok_kl * m).sum() / denom * (temperature ** 2)
@@ -115,7 +118,8 @@ def compute_soft_mtp_loss(
         vocab = mtp_logits.shape[-1]
         per_tok_ce = F.cross_entropy(
             mtp_logits.float().reshape(-1, vocab),
-            target_ids.long().reshape(-1),
+            target_ids.to(device=mtp_logits.device, dtype=torch.long).reshape(-1),
+            ignore_index=int(ignore_index),
             reduction="none",
         ).reshape(mtp_logits.shape[:-1])
         hard_loss = (per_tok_ce * m).sum() / denom
@@ -135,32 +139,36 @@ def soft_mtp_ce_gradient_hook(
     ntp_logits: "torch.Tensor",
     target_ids: "torch.Tensor",
     mask: Optional["torch.Tensor"] = None,
+    *,
+    ignore_index: int = -100,
 ) -> "torch.Tensor":
     """One-line straight-through Soft-MTP CE gradient recovery hook (`arXiv:2610.38331`).
 
-    Attach this hook to ``mtp_logits`` right before a standard or fused hard-label
-    cross-entropy loss: it subtracts the noisy residual ``(p_ntp - e_y) / N`` directly
-    from the incoming CE gradient ``(p_mtp - e_y) / N``, leaving the exact KL
-    self-distillation gradient ``(p_mtp - p_ntp) / N`` with zero extra forward pass.
+    Uses in-place ``scatter_add_`` (zero ``[B, T, V]`` one-hot allocation) and masks
+    ``target_ids == ignore_index`` (default HuggingFace ``-100``) automatically.
     """
     _require_torch()
     if not mtp_logits.requires_grad:
         return mtp_logits
 
     ntp_det = ntp_logits.detach().float()
-    tgt = target_ids.long()
-    mask_f = (
-        mask.to(device=mtp_logits.device, dtype=torch.float32)
-        if mask is not None
-        else torch.ones(mtp_logits.shape[:-1], device=mtp_logits.device, dtype=torch.float32)
-    )
+    tgt = target_ids.to(device=mtp_logits.device, dtype=torch.long)
+    valid_mask = (tgt != int(ignore_index)).to(device=mtp_logits.device, dtype=torch.float32)
+    if mask is not None:
+        mask_f = mask.to(device=mtp_logits.device, dtype=torch.float32) * valid_mask
+    else:
+        mask_f = valid_mask
     denom = mask_f.sum().clamp_min(1.0)
+    vocab = int(mtp_logits.shape[-1])
+    safe_tgt = tgt.clamp(min=0, max=vocab - 1).unsqueeze(-1)
+    neg_valid = (-valid_mask).unsqueeze(-1)
+    scale_factor = (mask_f / denom).unsqueeze(-1)
 
     def _strip_residual(grad: "torch.Tensor") -> "torch.Tensor":
         p_ntp = F.softmax(ntp_det, dim=-1)
-        one_hot = F.one_hot(tgt.clamp(min=0), num_classes=p_ntp.shape[-1]).to(dtype=p_ntp.dtype)
-        residual = (p_ntp - one_hot) * (mask_f.unsqueeze(-1) / denom)
-        return (grad.float() - residual).to(dtype=grad.dtype)
+        p_ntp.scatter_add_(-1, safe_tgt, neg_valid)
+        p_ntp.mul_(scale_factor)
+        return (grad.float() - p_ntp).to(dtype=grad.dtype)
 
     mtp_logits.register_hook(_strip_residual)
     return mtp_logits
@@ -253,12 +261,7 @@ def measure_mtp_acceptance_rate(
 
 
 class TwoStageMTPAligner:
-    """Two-stage Soft-MTP drafter aligner (`arXiv:2611.25813` + `arXiv:2610.38331`).
-
-    Freezes the fine-tuned target backbone and trains ONLY the MTP drafter head on
-    backbone-generated trajectories so speculative decoding speed is preserved after
-    domain or reasoning fine-tuning.
-    """
+    """Two-stage Soft-MTP drafter aligner (`arXiv:2611.25813` + `arXiv:2610.38331`)."""
 
     def __init__(
         self,

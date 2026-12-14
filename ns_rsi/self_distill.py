@@ -1,4 +1,4 @@
-"""Verified On-Policy Self-Distillation Engine (OASIS + DCE + SRCL + VOPD) for NS-RSI v0.7.0.
+"""Verified On-Policy Self-Distillation Engine (OASIS + DCE + SRCL + VOPD) for NS-RSI v0.7.1.
 
 Implements single-checkpoint, zero-external-teacher on-policy self-distillation designed
 for consumer-GPU (1x-2x T4) packed-GGUF LoRA / NS-RSI training:
@@ -12,8 +12,10 @@ for consumer-GPU (1x-2x T4) packed-GGUF LoRA / NS-RSI training:
      same loaded base weights (zero duplicate base model VRAM) while pairing reverse-KL
      distillation with shorter, answer-verified self-rewrites to curb `<think>` bloat.
   3. Verifiable On-Policy Distillation (VOPD) (`arXiv:2611.30325`):
-     Projects verifier advantage onto the teacher's implicit-reward log-ratio direction
-     and Rao-Blackwellizes over the vocabulary for dense, low-variance token-level updates.
+     Uses a KL-trust-region Rao-Blackwellized mirror-descent target
+     ``q_vopd = softmax(sg(log p_s) + eta(adv) * clip(sg(log q_T - log p_s)))`` (v0.7.1)
+     so large-vocabulary models (152k-248k Qwen vocabs) remain strictly non-negative,
+     convex, and immune to rare-token logit blowup or mode collapse.
 
 Author: Shlok Bendkule (l4rp7) | ORCID: 0009-0004-8376-4387
 """
@@ -77,7 +79,6 @@ class SelfDistillConfig:
             raise ValueError("temperature must be strictly positive.")
         if self.kl_clip_kappa <= 0.0:
             raise ValueError("kl_clip_kappa must be strictly positive.")
-        # Guard against arXiv:2611.38946 naive forward-KL collapse on unverified rollouts.
         if self.kl_direction == "forward_clipped" and not self.require_verified_scaffold:
             raise ValueError(
                 "Unsafe configuration (arXiv:2611.38946): forward-KL self-distillation "
@@ -93,13 +94,7 @@ def select_oasis_shortest_verified_scaffold(
     require_verified: bool = True,
     max_think_tokens: Optional[int] = None,
 ) -> Optional[ScaffoldSelection]:
-    """Select the shortest verified on-policy scaffold (OASIS, arXiv:2609.37915).
-
-    Returns ``None`` when ``require_verified=True`` and no rollout passes verification,
-    masking out failed problems so updates never chase unrecoverable privileged prefixes.
-    When multiple distinct verified attempts exist and no ``gold_reference`` is given,
-    a *distinct* verified attempt is used as the privileged teacher context (OASIS rule).
-    """
+    """Select the shortest verified on-policy scaffold (OASIS, arXiv:2609.37915)."""
     if not candidates:
         return None
 
@@ -119,10 +114,8 @@ def select_oasis_shortest_verified_scaffold(
     if gold_reference is not None and gold_reference.strip():
         teacher_ref = gold_reference.strip()
     elif len(ordered) >= 2:
-        # Distinct verified attempt provides non-identical privileged teacher signal (OASIS).
         teacher_ref = ordered[1].response
     else:
-        # Fall back to distinct unverified attempt if available, else the scaffold itself.
         distinct_other = [c for c in candidates if c is not shortest]
         teacher_ref = distinct_other[0].response if distinct_other else shortest.response
 
@@ -162,13 +155,7 @@ def compute_clipped_kl_loss(
     temperature: float = 1.0,
     clip_kappa: float = 10.0,
 ) -> Tuple["torch.Tensor", Dict[str, float]]:
-    """Compute token-level reverse-KL or clipped forward-KL with strict teacher stop-grad.
-
-    Args:
-        student_logits: ``[B, T, V]`` student logits (gradients flow here).
-        teacher_logits: ``[B, T, V]`` privileged teacher logits (detached via stop-grad).
-        response_mask: ``[B, T]`` binary/float mask (1.0 on response tokens, 0.0 on prompt/pad).
-    """
+    """Compute token-level reverse-KL or clipped forward-KL with strict teacher stop-grad."""
     _require_torch()
     if student_logits.shape != teacher_logits.shape:
         raise ValueError(
@@ -181,11 +168,9 @@ def compute_clipped_kl_loss(
     t_logp = F.log_softmax(teacher_logits.detach().float() / temperature, dim=-1)
 
     if direction == "reverse":
-        # D_KL(p_student || sg(q_teacher)) = sum_v p_s * (log p_s - log q_t)
         p_s = s_logp.exp()
         per_tok_kl = (p_s * (s_logp - t_logp)).sum(dim=-1)
     elif direction == "forward_clipped":
-        # Clipped D_KL(sg(q_teacher) || p_student) = min(kappa, sum_v q_t * (log q_t - log p_s))
         q_t = t_logp.exp()
         per_tok_kl = (q_t * (t_logp - s_logp)).sum(dim=-1)
     else:
@@ -217,18 +202,17 @@ def compute_vopd_loss(
     beta: float = 0.5,
     clip_kappa: float = 10.0,
 ) -> Tuple["torch.Tensor", Dict[str, float]]:
-    """Verifiable On-Policy Distillation loss (VOPD, arXiv:2611.30325).
+    """Stabilized Verifiable On-Policy Distillation loss (VOPD, arXiv:2611.30325).
 
-    Combines dense reverse-KL on-policy distillation with a Rao-Blackwellized
-    verifier-advantage weighting aligned along the teacher's implicit-reward
-    direction ``r_T(v | s) = log q_T(v | s) - log p_theta(v | s)`` over the full
-    vocabulary, avoiding the high variance of sparse trajectory-level GRPO alone.
+    Uses a KL-trust-region Rao-Blackwellized mirror-descent target over the full
+    vocabulary:
+      1. ``r_T(v | s) = clip(sg(log q_T(v | s) - log p_s(v | s)), -kappa, kappa)``
+      2. ``eta(adv) = clamp(0.5 + 0.5 * beta * tanh(adv), 0.05, 1.0)``
+      3. ``q_vopd(v | s) = softmax(sg(log p_s(v | s)) + eta(adv) * r_T(v | s))``
+      4. ``L_rb = D_KL(p_s || sg(q_vopd))`` (clipped to ``[0, kappa]``)
 
-    Args:
-        student_logits: ``[B, T, V]`` student logits.
-        teacher_logits: ``[B, T, V]`` privileged teacher logits (stop-grad).
-        response_mask: ``[B, T]`` response token mask.
-        verifier_advantage: ``[B]`` or ``[B, 1]`` centered verifier advantage per sequence.
+    Strictly non-negative and immune to rare-token logit blowup or mode collapse on
+    152k-248k Qwen vocabularies.
     """
     _require_torch()
     base_kl, kl_stats = compute_clipped_kl_loss(
@@ -241,32 +225,32 @@ def compute_vopd_loss(
     )
 
     s_logp = F.log_softmax(student_logits.float() / temperature, dim=-1)
+    s_logp_det = s_logp.detach()
     t_logp = F.log_softmax(teacher_logits.detach().float() / temperature, dim=-1)
     p_s = s_logp.exp()
 
-    # Teacher implicit reward direction (detached baseline) projected over full vocabulary:
-    # E_{v ~ p_s}[ r_T(v | s) ] where r_T = sg(log q_T - log p_s_old), differentiating through p_s.
-    r_implicit = (t_logp - s_logp.detach()).clamp(min=-clip_kappa, max=clip_kappa)
-    # Rao-Blackwellized expected implicit reward per token: sum_v p_theta(v|s) * r_T(v|s)
-    rb_expected_reward = (p_s * r_implicit).sum(dim=-1)
+    r_implicit = (t_logp - s_logp_det).clamp(min=-float(clip_kappa), max=float(clip_kappa))
 
     adv = verifier_advantage.to(device=student_logits.device, dtype=torch.float32)
     if adv.ndim == 1:
         adv = adv.unsqueeze(-1)
-    # Positive advantage amplifies movement toward teacher's implicit-reward direction;
-    # negative advantage dampens it cleanly (clamped multiplier prevents gradient sign flips).
-    adv_weight = (1.0 + float(beta) * torch.tanh(adv)).clamp(min=0.1, max=2.0)
+    eta = (0.5 + 0.5 * float(beta) * torch.tanh(adv)).clamp(min=0.05, max=1.0)
+    eta_vocab = eta.unsqueeze(-1)
+
+    q_vopd_logp = F.log_softmax(s_logp_det + eta_vocab * r_implicit, dim=-1)
+    per_tok_vopd_kl = (p_s * (s_logp - q_vopd_logp)).sum(dim=-1)
+    clipped_vopd_kl = torch.clamp(per_tok_vopd_kl, min=0.0, max=float(clip_kappa))
 
     mask_f = response_mask.to(device=student_logits.device, dtype=torch.float32)
     denom = mask_f.sum().clamp_min(1.0)
-    # Maximize expected implicit reward weighted by verifier advantage -> minimize negative.
-    rb_term = -((adv_weight * rb_expected_reward) * mask_f).sum() / denom * (temperature ** 2)
+    rb_term = (clipped_vopd_kl * mask_f).sum() / denom * (temperature ** 2)
     total_loss = 0.5 * base_kl + 0.5 * rb_term
 
     stats = dict(kl_stats)
     stats["vopd_total_loss"] = float(total_loss.detach().item())
     stats["vopd_rb_term"] = float(rb_term.detach().item())
     stats["mean_advantage"] = float(adv.mean().item())
+    stats["vopd_mean_eta"] = float(eta.mean().item())
     return total_loss, stats
 
 
@@ -277,11 +261,7 @@ def compute_srcl_concise_loss(
     *,
     compression_ratios: Optional["torch.Tensor"] = None,
 ) -> Tuple["torch.Tensor", Dict[str, float]]:
-    """Self-Refined Concise Learning loss (SRCL, arXiv:2609.30652).
-
-    Computes masked cross-entropy on shorter, answer-verified self-rewrites, optionally
-    weighted by each rewrite's length compression ratio ``clamp(L_orig / L_short, 1.0, 2.0)``.
-    """
+    """Self-Refined Concise Learning loss (SRCL, arXiv:2609.30652)."""
     _require_torch()
     bsz, seqlen, vocab = student_logits.shape
     per_tok_ce = F.cross_entropy(
@@ -308,12 +288,7 @@ def compute_srcl_concise_loss(
 
 
 class DynamicCoEvolutionTeacher:
-    """Zero-extra-VRAM co-evolving privileged teacher (DCE, arXiv:2609.30652).
-
-    Runs teacher forward passes directly through the *exact same* loaded model under
-    ``torch.no_grad()`` (or an optional detached lightweight LoRA state snapshot) so
-    a 35B packed-GGUF model never duplicates base weights in GPU VRAM.
-    """
+    """Zero-extra-VRAM co-evolving privileged teacher (DCE, arXiv:2609.30652)."""
 
     def __init__(
         self,

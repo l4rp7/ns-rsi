@@ -135,4 +135,4 @@ def test_shadow_adapter_auto_gguf_export_and_cli(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert inspect_gguf_file(cli_out)["metadata"]["general.architecture"] == "llama"
-    assert ns_rsi.__version__ == "0.7.0"
+    assert ns_rsi.__version__ == "0.7.1"
