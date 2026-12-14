@@ -2,17 +2,25 @@ cff-version: 1.2.0
 message: "If you use NS-RSI in your research or code, please cite it as below."
 title: "NS-RSI: Null-Space Recursive Self-Improvement for Dense and Sparse MoE LLMs"
 type: software
+version: "0.5.2"
+date-released: "2026-12-13"
+license: MIT
+doi: "10.6084/m9.figshare.35308015"
+identifiers:
+  - type: doi
+    value: "10.6084/m9.figshare.35308015"
+    description: "Figshare Preprint v0.5.2"
+  - type: doi
+    value: "10.5281/zenodo.25088715"
+    description: "Zenodo Archive"
 authors:
-  - given-names: Shlok
-    family-names: Bendkule
-    alias: l4rp7
+  - given-names: "Shlok"
+    family-names: "Bendkule"
+    alias: "l4rp7"
     orcid: "https://orcid.org/0009-0004-8376-4387"
     website: "https://l4rp7.github.io/"
 repository-code: "https://github.com/l4rp7/ns-rsi"
 url: "https://l4rp7.github.io/"
-license: MIT
-version: "0.5.1"
-date-released: "2026-12-11"
 keywords:
   - recursive-self-improvement
   - null-space-projection
