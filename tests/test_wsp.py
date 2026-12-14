@@ -1,4 +1,4 @@
-"""Tests for NS-RSI v0.6.0 Null-Space Weight Space Programming (WSP)."""
+"""Tests for NS-RSI v0.6.1 Null-Space Weight Space Programming (WSP)."""
 
 from __future__ import annotations
 
@@ -317,7 +317,7 @@ def test_wsp_cli_demo_and_compile(tmp_path: Path) -> None:
     )
     assert rc2 == 0
     assert inspect_gguf_file(out_p)["valid"] is True
-    assert ns_rsi.__version__ == "0.6.0"
+    assert ns_rsi.__version__ == "0.6.1"
 
 
 def test_pure_numpy_import_without_torch() -> None:
@@ -326,7 +326,120 @@ def test_pure_numpy_import_without_torch() -> None:
         "import sys; sys.modules['torch'] = None; "
         "import ns_rsi; "
         "from ns_rsi import NullSpaceWSPCompiler, WSPCircuitAtlas; "
-        "assert ns_rsi.__version__ == '0.6.0'"
+        "assert ns_rsi.__version__ == '0.6.1'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Pure-NumPy import failed: {proc.stderr}"
+
+
+def test_wsp_symmetric_lowdin_order_invariance_and_fallback() -> None:
+    """Symmetric Lowdin orthogonalization must be permutation-invariant and zero-leak."""
+    from ns_rsi.wsp import NullSpaceWSPCompiler
+
+    rng = np.random.default_rng(77)
+    d_model = 128
+    anchors = rng.standard_normal((60, d_model))
+    shared_dir = rng.standard_normal((4, d_model))
+    specs = {
+        "reasoning": shared_dir + 0.4 * rng.standard_normal((16, d_model))[:4],
+        "coding": shared_dir + 0.4 * rng.standard_normal((16, d_model))[:4],
+        "calibration": shared_dir + 0.4 * rng.standard_normal((16, d_model))[:4],
+        "anti_syc": shared_dir + 0.4 * rng.standard_normal((16, d_model))[:4],
+    }
+    specs_rev = {k: specs[k] for k in reversed(list(specs.keys()))}
+
+    compiler = NullSpaceWSPCompiler(rank_per_specialist=3, var_keep=0.80, max_retention_rank=24)
+    bank_fwd = compiler.compile(anchors, specs, num_layers=8, orthogonalization="symmetric")
+    bank_rev = compiler.compile(anchors, specs_rev, num_layers=8, orthogonalization="symmetric")
+
+    assert bank_fwd.metadata["orthogonalization"] == "symmetric"
+    assert bank_rev.metadata["orthogonalization"] == "symmetric"
+    assert bank_fwd.max_retention_leak < 1e-6
+    assert bank_fwd.cross_specialist_max_leak < 1e-6
+    assert bank_rev.max_retention_leak < 1e-6
+    assert bank_rev.cross_specialist_max_leak < 1e-6
+
+    # Order-invariance: each specialist's orthogonal projector V_i^T V_i must match regardless of dict order!
+    for name in specs:
+        v_f = bank_fwd.specialists[name].basis
+        v_r = bank_rev.specialists[name].basis
+        proj_diff = np.linalg.norm(v_f.T @ v_f - v_r.T @ v_r)
+        assert proj_diff < 1e-10, f"Order invariance violated for {name}: diff={proj_diff}"
+
+    # Strictly duplicate / collinear specialists should fall back gracefully without crashing
+    dup_specs = {"a": specs["reasoning"], "b": specs["reasoning"].copy()}
+    bank_dup = compiler.compile(anchors, dup_specs, num_layers=8, orthogonalization="symmetric")
+    assert bank_dup.metadata["orthogonalization"] == "sequential_fallback"
+    assert bank_dup.max_retention_leak < 1e-6
+    assert bank_dup.cross_specialist_max_leak < 1e-6
+
+
+def test_wsp_paired_intermediate_basis_coherent_swiglu_circuit() -> None:
+    """Paired rectangular projections (ffn_up_shexp + ffn_down_shexp) must share Q_mid."""
+    from ns_rsi.wsp import NullSpaceWSPCompiler, WSPCircuitAtlas, WSPTrunkTensor
+
+    rng = np.random.default_rng(101)
+    d_model, d_mid = 64, 32
+    anchors = rng.standard_normal((30, d_model))
+    specs = {
+        "math": rng.standard_normal((12, d_model)),
+        "code": rng.standard_normal((12, d_model)),
+    }
+    compiler = NullSpaceWSPCompiler(rank_per_specialist=4, var_keep=0.70, max_retention_rank=16)
+    bank = compiler.compile(anchors, specs, num_layers=4, orthogonalization="symmetric")
+    atlas = WSPCircuitAtlas(
+        model_name="test-qwen4-shexp",
+        d_model=d_model,
+        num_layers=4,
+        trunk_tensors=[
+            WSPTrunkTensor(name="blk.1.ffn_gate_shexp.weight", in_dim=d_model, out_dim=d_mid, layer_idx=1),
+            WSPTrunkTensor(name="blk.1.ffn_up_shexp.weight", in_dim=d_model, out_dim=d_mid, layer_idx=1),
+            WSPTrunkTensor(name="blk.1.ffn_down_shexp.weight", in_dim=d_mid, out_dim=d_model, layer_idx=1),
+        ],
+    )
+    state, meta = compiler.build_lora_state(bank, atlas, alpha_scale=0.05, paired_intermediate=True)
+    assert meta["paired_intermediate"] is True
+    # dW_up: (d_mid, d_model) = B_up @ A_up; dW_down: (d_model, d_mid) = B_down @ A_down
+    dw_up = state["blk.1.ffn_up_shexp.weight.lora_b"] @ state["blk.1.ffn_up_shexp.weight.lora_a"]
+    dw_down = state["blk.1.ffn_down_shexp.weight.lora_b"] @ state["blk.1.ffn_down_shexp.weight.lora_a"]
+    composed = dw_down @ dw_up  # (d_model, d_model)
+    # Coherent transmission: trace should be strongly positive and purely in null space of U_ret
+    assert float(np.trace(composed)) > 1e-4
+    leak = float(np.linalg.norm(composed @ bank.retention_basis) / (np.linalg.norm(composed) + 1e-12))
+    assert leak < 1e-5
+
+
+def test_post_adamw_project_lora_weights_to_nullspace() -> None:
+    """project_lora_weights_to_nullspace must scrub AdamW drift down to <1e-6 on NumPy & Torch."""
+    import torch
+    from ns_rsi.wsp import NullSpaceWSPCompiler, project_lora_weights_to_nullspace
+
+    rng = np.random.default_rng(202)
+    d_model, rank = 64, 8
+    anchors = rng.standard_normal((40, d_model))
+    bank = NullSpaceWSPCompiler(rank_per_specialist=4, var_keep=0.80, max_retention_rank=16).compile(
+        anchors, {"s1": rng.standard_normal((12, d_model))}, num_layers=2
+    )
+
+    # 1. NumPy dict with deliberate retention-subspace drift
+    lora_dict = {
+        "blk.0.attn_q.weight.lora_a": rng.standard_normal((rank, d_model)).astype(np.float32),
+        "blk.0.attn_output.weight.lora_b": rng.standard_normal((d_model, rank)).astype(np.float32),
+    }
+    stats = project_lora_weights_to_nullspace(lora_dict, bank)
+    assert stats["projected_tensors"] == 2
+    assert stats["max_leak_before"] > 0.1
+    assert stats["max_leak_after"] < 1e-6
+
+    # 2. PyTorch module with deliberate retention-subspace drift
+    class DummyPEFT(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lora_A = torch.nn.Parameter(torch.randn(rank, d_model, dtype=torch.float32))
+            self.lora_B = torch.nn.Parameter(torch.randn(d_model, rank, dtype=torch.float32))
+
+    mod = DummyPEFT()
+    tstats = project_lora_weights_to_nullspace(mod, bank)
+    assert tstats["projected_tensors"] == 2
+    assert tstats["max_leak_before"] > 0.1
+    assert tstats["max_leak_after"] < 1e-6

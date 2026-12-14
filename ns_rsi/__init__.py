@@ -123,12 +123,13 @@ from ns_rsi.wsp import (
     compute_retention_basis,
     fold_wsp_into_fd_nullspace,
     is_safe_trunk_tensor,
+    project_lora_weights_to_nullspace,
     project_orthogonal,
     select_best_alpha,
     warm_start_peft_lora,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 __all__ = [
     "__version__",
@@ -147,6 +148,7 @@ __all__ = [
     "compute_retention_basis",
     "fold_wsp_into_fd_nullspace",
     "is_safe_trunk_tensor",
+    "project_lora_weights_to_nullspace",
     "project_orthogonal",
     "select_best_alpha",
     "warm_start_peft_lora",

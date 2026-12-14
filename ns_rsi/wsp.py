@@ -595,6 +595,41 @@ def _compute_orth_leak(a_rows: np.ndarray, b_cols: np.ndarray) -> float:
     return float(np.linalg.norm(a_rows @ b_cols) / denom)
 
 
+
+def _symmetric_polar_rows(mat: np.ndarray, sv_rel_tol: float = 1e-7) -> Tuple[np.ndarray, bool]:
+    """Return the nearest row-orthonormal matrix (Lowdin / polar factor) U @ Vt.
+
+    If `mat` (R x D, R <= D) is well-conditioned (min_sv / max_sv > sv_rel_tol),
+    returns `(U @ Vt, True)` which minimizes Frobenius distortion symmetrically
+    across all rows (order-invariant across specialist blocks).
+    If rank-deficient, returns `(mat, False)` so caller can fall back safely.
+    """
+    if mat.shape[0] == 0:
+        return mat.copy(), True
+    if mat.shape[0] > mat.shape[1]:
+        return mat.copy(), False
+    u, s, vt = np.linalg.svd(mat, full_matrices=False)
+    if s.size == 0 or float(s[0]) <= 0.0:
+        return mat.copy(), False
+    if float(s[-1]) <= sv_rel_tol * float(s[0]):
+        return mat.copy(), False
+    return np.ascontiguousarray(u @ vt, dtype=np.float64), True
+
+
+def _infer_paired_projection_family(tensor_name: str) -> str:
+    """Group paired rectangular projections within a block so up/down share Q_mid."""
+    lower = tensor_name.lower()
+    if "shexp" in lower or "shared_expert" in lower:
+        return "shexp"
+    if any(k in lower for k in ("ffn_gate", "ffn_up", "ffn_down", "gate_proj", "up_proj", "down_proj")):
+        return "ffn"
+    if any(k in lower for k in ("ssm_", "in_proj", "out_proj")):
+        return "ssm"
+    if any(k in lower for k in ("attn_", "q_proj", "k_proj", "v_proj", "o_proj")):
+        return "attn"
+    return "other"
+
+
 class NullSpaceWSPCompiler:
     """Closed-form orthogonal multi-specialist Weight Space Programming compiler."""
 
@@ -624,10 +659,27 @@ class NullSpaceWSPCompiler:
         rank_per_specialist: Optional[int] = None,
         full_attn_stride: Optional[int] = 4,
         full_attn_boost: float = 1.15,
+        orthogonalization: Literal["symmetric", "sequential"] = "symmetric",
     ) -> CompiledWSPBank:
-        """Compile multiple specialists sequentially orthogonal to `U_ret` and each other."""
+        """Compile multiple specialists orthogonal to `U_ret` and each other.
+
+        Args:
+            orthogonalization:
+                - `"symmetric"` (default, v0.6.1+): Lowdin / polar symmetric
+                  orthogonalization inside `P_null = I - Q_ret Q_ret^T`. Every
+                  specialist is treated order-invariantly, minimizing total
+                  Frobenius distortion so earlier specialists never starve
+                  later ones. Automatically falls back to sequential QR if
+                  specialists are strictly rank-deficient / collinear.
+                - `"sequential"`: Gram-Schmidt / QR sequential extraction in
+                  dictionary order (v0.6.0 behavior).
+        """
         if not specialist_contrasts:
             raise ValueError("specialist_contrasts must contain at least one specialist.")
+        if orthogonalization not in ("symmetric", "sequential"):
+            raise ValueError(
+                f"Unsupported orthogonalization {orthogonalization!r}; expected 'symmetric' or 'sequential'."
+            )
 
         u_ret, var_kept = compute_retention_basis(
             retention_source,
@@ -638,65 +690,165 @@ class NullSpaceWSPCompiler:
         r_target = int(rank_per_specialist or self.rank_per_specialist)
 
         if u_ret.shape[1] > 0:
-            u_accum, _ = np.linalg.qr(u_ret, mode="reduced")
+            q_ret, _ = np.linalg.qr(u_ret, mode="reduced")
         else:
-            u_accum = np.zeros((d_model, 0), dtype=np.float64)
+            q_ret = np.zeros((d_model, 0), dtype=np.float64)
 
         specialists: Dict[str, SpecialistSubspace] = {}
         max_ret_leak = 0.0
+        orth_used = orthogonalization
 
-        for spec_name, raw_val in specialist_contrasts.items():
-            diffs = _normalize_contrast_input(raw_val, d_model, spec_name)
-            raw_norm = float(np.linalg.norm(diffs))
-            d_orth = project_orthogonal(diffs, u_accum)
-            orth_norm = float(np.linalg.norm(d_orth))
-            orth_ratio = orth_norm / (raw_norm + 1e-12)
+        # Attempt symmetric (Lowdin / polar) orthogonalization inside P_null
+        used_symmetric = False
+        if orthogonalization == "symmetric":
+            raw_blocks: List[Tuple[str, np.ndarray, np.ndarray, np.ndarray, int, float]] = []
+            total_req = 0
+            remaining_null = max(0, d_model - q_ret.shape[1])
 
-            if orth_norm <= self.sv_tol:
-                specialists[spec_name] = SpecialistSubspace(
-                    name=spec_name,
-                    basis=np.zeros((0, d_model), dtype=np.float64),
-                    normalized_sv=np.zeros((0,), dtype=np.float64),
-                    raw_sv=np.zeros((0,), dtype=np.float64),
-                    pair_count=int(diffs.shape[0]),
-                    orth_energy_ratio=0.0,
-                    retention_leak=0.0,
-                )
-                continue
+            for spec_name, raw_val in specialist_contrasts.items():
+                diffs = _normalize_contrast_input(raw_val, d_model, spec_name)
+                raw_norm = float(np.linalg.norm(diffs))
+                d_orth = project_orthogonal(diffs, q_ret)
+                orth_norm = float(np.linalg.norm(d_orth))
+                orth_ratio = orth_norm / (raw_norm + 1e-12)
 
-            _, sv, vt = np.linalg.svd(d_orth, full_matrices=False)
-            valid = sv > max(self.sv_tol, self.sv_tol * float(sv[0]))
-            sv_v = sv[valid]
-            vt_v = vt[valid]
+                if orth_norm <= self.sv_tol:
+                    raw_blocks.append((
+                        spec_name,
+                        np.zeros((0, d_model), dtype=np.float64),
+                        np.zeros((0,), dtype=np.float64),
+                        np.zeros((0,), dtype=np.float64),
+                        int(diffs.shape[0]),
+                        0.0,
+                    ))
+                    continue
 
-            remaining_dim = max(0, d_model - u_accum.shape[1])
-            r_s = min(r_target, int(vt_v.shape[0]), remaining_dim)
-            if r_s <= 0:
-                v_s = np.zeros((0, d_model), dtype=np.float64)
-                sig_norm = np.zeros((0,), dtype=np.float64)
-                sig_raw = np.zeros((0,), dtype=np.float64)
-                leak_s = 0.0
-            else:
-                v_cand = project_orthogonal(vt_v[:r_s], u_accum)
+                _, sv, vt = np.linalg.svd(d_orth, full_matrices=False)
+                valid = sv > max(self.sv_tol, self.sv_tol * float(sv[0]))
+                sv_v = sv[valid]
+                vt_v = vt[valid]
+                r_s = min(r_target, int(vt_v.shape[0]))
+                if r_s <= 0:
+                    raw_blocks.append((
+                        spec_name,
+                        np.zeros((0, d_model), dtype=np.float64),
+                        np.zeros((0,), dtype=np.float64),
+                        np.zeros((0,), dtype=np.float64),
+                        int(diffs.shape[0]),
+                        float(orth_ratio),
+                    ))
+                    continue
+
+                v_cand = project_orthogonal(vt_v[:r_s], q_ret)
                 q_s, _ = np.linalg.qr(v_cand.T, mode="reduced")
                 v_s = np.ascontiguousarray(q_s.T[:r_s], dtype=np.float64)
                 sig_raw = np.ascontiguousarray(sv_v[:r_s], dtype=np.float64)
                 sig_norm = np.ascontiguousarray(sig_raw / (float(sig_raw[0]) + 1e-12), dtype=np.float64)
-                leak_s = _compute_orth_leak(v_s, u_ret)
-                max_ret_leak = max(max_ret_leak, leak_s)
+                raw_blocks.append((spec_name, v_s, sig_norm, sig_raw, int(diffs.shape[0]), float(orth_ratio)))
+                total_req += r_s
 
-                stacked = np.hstack([u_accum, v_s.T]) if u_accum.shape[1] > 0 else v_s.T
-                u_accum, _ = np.linalg.qr(stacked, mode="reduced")
+            non_empty = [b for b in raw_blocks if b[1].shape[0] > 0]
+            if total_req == 0:
+                used_symmetric = True
+                for spec_name, v_s, sig_norm, sig_raw, n_pairs, orth_ratio in raw_blocks:
+                    specialists[spec_name] = SpecialistSubspace(
+                        name=spec_name,
+                        basis=v_s,
+                        normalized_sv=sig_norm,
+                        raw_sv=sig_raw,
+                        pair_count=n_pairs,
+                        orth_energy_ratio=orth_ratio,
+                        retention_leak=0.0,
+                    )
+            elif total_req <= remaining_null:
+                stacked_v = np.vstack([b[1] for b in non_empty])
+                # Two-pass null-space projection + symmetric polar orthogonalization
+                polar_v, ok = _symmetric_polar_rows(stacked_v, sv_rel_tol=1e-7)
+                if ok:
+                    polar_v = project_orthogonal(polar_v, q_ret)
+                    polar_v, ok2 = _symmetric_polar_rows(polar_v, sv_rel_tol=1e-7)
+                if ok and ok2:
+                    used_symmetric = True
+                    cursor = 0
+                    for spec_name, v_s, sig_norm, sig_raw, n_pairs, orth_ratio in raw_blocks:
+                        r_s = v_s.shape[0]
+                        if r_s == 0:
+                            v_out = v_s
+                            leak_s = 0.0
+                        else:
+                            v_out = np.ascontiguousarray(polar_v[cursor : cursor + r_s], dtype=np.float64)
+                            cursor += r_s
+                            leak_s = _compute_orth_leak(v_out, u_ret)
+                            max_ret_leak = max(max_ret_leak, leak_s)
+                        specialists[spec_name] = SpecialistSubspace(
+                            name=spec_name,
+                            basis=v_out,
+                            normalized_sv=sig_norm,
+                            raw_sv=sig_raw,
+                            pair_count=n_pairs,
+                            orth_energy_ratio=orth_ratio,
+                            retention_leak=float(leak_s),
+                        )
 
-            specialists[spec_name] = SpecialistSubspace(
-                name=spec_name,
-                basis=v_s,
-                normalized_sv=sig_norm,
-                raw_sv=sig_raw,
-                pair_count=int(diffs.shape[0]),
-                orth_energy_ratio=float(orth_ratio),
-                retention_leak=float(leak_s),
-            )
+        if not used_symmetric:
+            if orthogonalization == "symmetric":
+                orth_used = "sequential_fallback"
+            specialists = {}
+            max_ret_leak = 0.0
+            u_accum = q_ret.copy()
+
+            for spec_name, raw_val in specialist_contrasts.items():
+                diffs = _normalize_contrast_input(raw_val, d_model, spec_name)
+                raw_norm = float(np.linalg.norm(diffs))
+                d_orth = project_orthogonal(diffs, u_accum)
+                orth_norm = float(np.linalg.norm(d_orth))
+                orth_ratio = orth_norm / (raw_norm + 1e-12)
+
+                if orth_norm <= self.sv_tol:
+                    specialists[spec_name] = SpecialistSubspace(
+                        name=spec_name,
+                        basis=np.zeros((0, d_model), dtype=np.float64),
+                        normalized_sv=np.zeros((0,), dtype=np.float64),
+                        raw_sv=np.zeros((0,), dtype=np.float64),
+                        pair_count=int(diffs.shape[0]),
+                        orth_energy_ratio=0.0,
+                        retention_leak=0.0,
+                    )
+                    continue
+
+                _, sv, vt = np.linalg.svd(d_orth, full_matrices=False)
+                valid = sv > max(self.sv_tol, self.sv_tol * float(sv[0]))
+                sv_v = sv[valid]
+                vt_v = vt[valid]
+
+                remaining_dim = max(0, d_model - u_accum.shape[1])
+                r_s = min(r_target, int(vt_v.shape[0]), remaining_dim)
+                if r_s <= 0:
+                    v_s = np.zeros((0, d_model), dtype=np.float64)
+                    sig_norm = np.zeros((0,), dtype=np.float64)
+                    sig_raw = np.zeros((0,), dtype=np.float64)
+                    leak_s = 0.0
+                else:
+                    v_cand = project_orthogonal(vt_v[:r_s], u_accum)
+                    q_s, _ = np.linalg.qr(v_cand.T, mode="reduced")
+                    v_s = np.ascontiguousarray(q_s.T[:r_s], dtype=np.float64)
+                    sig_raw = np.ascontiguousarray(sv_v[:r_s], dtype=np.float64)
+                    sig_norm = np.ascontiguousarray(sig_raw / (float(sig_raw[0]) + 1e-12), dtype=np.float64)
+                    leak_s = _compute_orth_leak(v_s, u_ret)
+                    max_ret_leak = max(max_ret_leak, leak_s)
+
+                    stacked = np.hstack([u_accum, v_s.T]) if u_accum.shape[1] > 0 else v_s.T
+                    u_accum, _ = np.linalg.qr(stacked, mode="reduced")
+
+                specialists[spec_name] = SpecialistSubspace(
+                    name=spec_name,
+                    basis=v_s,
+                    normalized_sv=sig_norm,
+                    raw_sv=sig_raw,
+                    pair_count=int(diffs.shape[0]),
+                    orth_energy_ratio=float(orth_ratio),
+                    retention_leak=float(leak_s),
+                )
 
         names = list(specialists.keys())
         cross_leak = 0.0
@@ -740,6 +892,7 @@ class NullSpaceWSPCompiler:
                 "var_keep": self.var_keep,
                 "full_attn_stride": full_attn_stride,
                 "full_attn_boost": full_attn_boost,
+                "orthogonalization": orth_used,
             },
         )
 
@@ -752,10 +905,18 @@ class NullSpaceWSPCompiler:
         skill_weights: Optional[Mapping[str, float]] = None,
         key_format: Literal["gguf", "peft"] = "gguf",
         asymmetric_scale: float = 0.35,
+        paired_intermediate: bool = True,
         seed: int = 20011,
         dtype: Literal["float32", "float16"] = "float32",
     ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
-        """Materialize LoRA `(A, B)` matrices for every safe trunk tensor in `atlas`."""
+        """Materialize LoRA `(A, B)` matrices for every safe trunk tensor in `atlas`.
+
+        When `paired_intermediate=True` (default, v0.6.1+), paired rectangular
+        projections in the same block and family (e.g., `ffn_up_shexp` [d, m]
+        and `ffn_down_shexp` [m, d]) share a single deterministic orthonormal
+        intermediate basis `Q_mid` of shape `(m, R)` instead of independent
+        random bases, preserving coherent rank-R transmission `dW_down @ dW_up`.
+        """
         if key_format not in ("gguf", "peft"):
             raise ValueError(f"Unsupported key_format {key_format!r}; expected 'gguf' or 'peft'.")
 
@@ -775,6 +936,20 @@ class NullSpaceWSPCompiler:
         lora_state: Dict[str, np.ndarray] = {}
         targeted = 0
         skipped: List[str] = []
+        q_mid_cache: Dict[Tuple[int, str, int], np.ndarray] = {}
+
+        def _get_intermediate_basis(l_idx: int, fam: str, mid_dim: int, idx_salt: int) -> np.ndarray:
+            if paired_intermediate:
+                ckey = (l_idx, fam, mid_dim)
+                if ckey not in q_mid_cache:
+                    fam_hash = sum((i + 1) * ord(ch) for i, ch in enumerate(fam))
+                    prng = np.random.default_rng(int(seed) + l_idx * 1009 + fam_hash * 37 + mid_dim)
+                    q_m, _ = np.linalg.qr(prng.standard_normal((mid_dim, r_total)), mode="reduced")
+                    q_mid_cache[ckey] = np.ascontiguousarray(q_m, dtype=np.float64)
+                return q_mid_cache[ckey]
+            prng = np.random.default_rng(int(seed) + l_idx * 101 + idx_salt)
+            q_m, _ = np.linalg.qr(prng.standard_normal((mid_dim, r_total)), mode="reduced")
+            return np.ascontiguousarray(q_m, dtype=np.float64)
 
         for tensor in atlas.trunk_tensors:
             if not is_safe_trunk_tensor(tensor.name, [tensor.in_dim, tensor.out_dim], atlas.num_layers):
@@ -786,17 +961,17 @@ class NullSpaceWSPCompiler:
                 continue
 
             lw = float(layer_w[tensor.layer_idx])
-            rng = np.random.default_rng(int(seed) + tensor.layer_idx * 101 + targeted)
+            fam = _infer_paired_projection_family(tensor.name)
 
             if in_d == d_model and out_d == d_model:
                 a_mat = v_active * sqrt_mag[:, None]
                 b_mat = v_active.T * (sign_active * float(alpha_scale) * lw * sqrt_mag)[None, :]
             elif in_d == d_model:
                 a_mat = v_active * sqrt_mag[:, None]
-                q_out, _ = np.linalg.qr(rng.standard_normal((out_d, r_total)), mode="reduced")
+                q_out = _get_intermediate_basis(tensor.layer_idx, fam, out_d, targeted)
                 b_mat = q_out * (sign_active * float(alpha_scale) * lw * float(asymmetric_scale) * sqrt_mag)[None, :]
             else:
-                q_in, _ = np.linalg.qr(rng.standard_normal((in_d, r_total)), mode="reduced")
+                q_in = _get_intermediate_basis(tensor.layer_idx, fam, in_d, targeted)
                 a_mat = q_in.T * (float(asymmetric_scale) * sqrt_mag)[:, None]
                 b_mat = v_active.T * (sign_active * float(alpha_scale) * lw * sqrt_mag)[None, :]
 
@@ -819,6 +994,7 @@ class NullSpaceWSPCompiler:
             "cross_specialist_max_leak": float(bank.cross_specialist_max_leak),
             "skill_weights": dict(skill_weights) if skill_weights is not None else {k: 1.0 for k in bank.specialists},
             "key_format": key_format,
+            "paired_intermediate": bool(paired_intermediate),
         }
         return lora_state, meta
 
@@ -833,6 +1009,7 @@ class NullSpaceWSPCompiler:
         skill_weights: Optional[Mapping[str, float]] = None,
         dtype: Literal["f16", "f32"] = "f16",
         asymmetric_scale: float = 0.35,
+        paired_intermediate: bool = True,
         seed: int = 20011,
         ollama_base: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -844,6 +1021,7 @@ class NullSpaceWSPCompiler:
             skill_weights=skill_weights,
             key_format="gguf",
             asymmetric_scale=asymmetric_scale,
+            paired_intermediate=paired_intermediate,
             seed=seed,
             dtype="float32",
         )
@@ -1028,6 +1206,122 @@ def warm_start_peft_lora(
         "module_names": updated_modules,
         "retention_leak": float(_compute_orth_leak(v_active, bank.retention_basis)),
         "alpha_scale": float(alpha_scale),
+    }
+
+
+def project_lora_weights_to_nullspace(
+    target: Union[Any, Dict[str, np.ndarray]],
+    retention_source: Union[FrequentDirectionsNullSpace, CompiledWSPBank, np.ndarray],
+    *,
+    var_keep: float = 0.85,
+    max_k: int = 128,
+) -> Dict[str, Any]:
+    """Post-AdamW null-space projection for trained LoRA adapters.
+
+    Adaptive optimizers (AdamW / paged_adamw_8bit) accumulate momentum and
+    weight-decay updates that slowly drift LoRA weights out of the retention
+    null space even when per-step gradients are projected. Calling this after
+    training (or between epochs) projects every residual-dimension LoRA tensor
+    (`lora_A` with shape `[r, d_model]` or `lora_B` with shape `[d_model, r]`)
+    cleanly back onto `P_null = I - Q_ret Q_ret^T` in-place.
+
+    Supports both PyTorch PEFT models (`named_parameters()`) and NumPy/Torch
+    state dicts.
+    """
+    if isinstance(retention_source, CompiledWSPBank):
+        u_ret = retention_source.retention_basis
+    else:
+        u_ret, _ = compute_retention_basis(retention_source, var_keep=var_keep, max_k=max_k)
+
+    d_model = int(u_ret.shape[0])
+    if u_ret.shape[1] > 0:
+        q_ret, _ = np.linalg.qr(u_ret.astype(np.float64), mode="reduced")
+    else:
+        q_ret = np.zeros((d_model, 0), dtype=np.float64)
+
+    projected = 0
+    max_before = 0.0
+    max_after = 0.0
+
+    def _leak_rows(mat_2d: np.ndarray) -> float:
+        if q_ret.shape[1] == 0:
+            return 0.0
+        denom = float(np.linalg.norm(mat_2d))
+        if denom <= 1e-12:
+            return 0.0
+        return float(np.linalg.norm(mat_2d @ q_ret) / denom)
+
+    if isinstance(target, Mapping):
+        for name, arr in list(target.items()):
+            lname = name.lower()
+            if "lora_a" not in lname and "lora_b" not in lname:
+                continue
+            is_torch = hasattr(arr, "detach") and hasattr(arr, "cpu")
+            np_arr = arr.detach().cpu().to(dtype=arr.dtype).numpy() if is_torch else np.asarray(arr)
+            if np_arr.ndim != 2:
+                continue
+            orig_dtype = np_arr.dtype
+            w64 = np_arr.astype(np.float64)
+            changed = False
+            if ("lora_a" in lname) and w64.shape[1] == d_model:
+                max_before = max(max_before, _leak_rows(w64))
+                w64 = w64 - (w64 @ q_ret) @ q_ret.T if q_ret.shape[1] > 0 else w64
+                max_after = max(max_after, _leak_rows(w64))
+                changed = True
+            elif ("lora_b" in lname) and w64.shape[0] == d_model:
+                max_before = max(max_before, _leak_rows(w64.T))
+                w64 = w64 - q_ret @ (q_ret.T @ w64) if q_ret.shape[1] > 0 else w64
+                max_after = max(max_after, _leak_rows(w64.T))
+                changed = True
+            if changed:
+                if is_torch:
+                    import torch
+                    with torch.no_grad():
+                        arr.copy_(torch.from_numpy(w64).to(device=arr.device, dtype=arr.dtype))
+                else:
+                    target[name] = np.ascontiguousarray(w64, dtype=orig_dtype)
+                projected += 1
+    elif hasattr(target, "named_parameters"):
+        import torch
+        q_cache: Dict[Tuple[str, Any], Any] = {}
+        with torch.no_grad():
+            for name, param in target.named_parameters():
+                lname = name.lower()
+                if ("lora_a" not in lname and "lora_b" not in lname) or param.ndim != 2:
+                    continue
+                if param.device.type == "meta":
+                    continue
+                k = (str(param.device), param.dtype)
+                if k not in q_cache:
+                    q_cache[k] = torch.from_numpy(q_ret).to(device=param.device, dtype=torch.float64)
+                qt = q_cache[k]
+                w64 = param.data.to(dtype=torch.float64)
+                changed = False
+                if ("lora_a" in lname) and w64.shape[1] == d_model:
+                    denom = float(torch.linalg.norm(w64).item())
+                    if denom > 1e-12 and qt.shape[1] > 0:
+                        max_before = max(max_before, float(torch.linalg.norm(w64 @ qt).item()) / denom)
+                        w64 = w64 - (w64 @ qt) @ qt.T
+                        max_after = max(max_after, float(torch.linalg.norm(w64 @ qt).item()) / (float(torch.linalg.norm(w64).item()) + 1e-12))
+                    changed = True
+                elif ("lora_b" in lname) and w64.shape[0] == d_model:
+                    denom = float(torch.linalg.norm(w64).item())
+                    if denom > 1e-12 and qt.shape[1] > 0:
+                        max_before = max(max_before, float(torch.linalg.norm(qt.T @ w64).item()) / denom)
+                        w64 = w64 - qt @ (qt.T @ w64)
+                        max_after = max(max_after, float(torch.linalg.norm(qt.T @ w64).item()) / (float(torch.linalg.norm(w64).item()) + 1e-12))
+                    changed = True
+                if changed:
+                    param.data.copy_(w64.to(dtype=param.dtype))
+                    projected += 1
+    else:
+        raise TypeError("target must be a dict/Mapping of LoRA tensors or a PyTorch module with named_parameters().")
+
+    return {
+        "projected_tensors": projected,
+        "max_leak_before": float(max_before),
+        "max_leak_after": float(max_after),
+        "retention_rank": int(q_ret.shape[1]),
     }
 
 

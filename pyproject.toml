@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ns-rsi"
-version = "0.6.0"
+version = "0.6.1"
 description = "Null-Space Recursive Self-Improvement & Weight Space Programming for Dense, Sparse MoE, and Local LLMs"
 readme = "README.md"
 license = {text = "MIT"}
