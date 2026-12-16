@@ -1,7 +1,6 @@
-"""Tri-Gate Anti-Collapse Controller for NS-RSI v2.
+"""Tri-Gate (+ Canary + MSP Split Scorecard) Anti-Collapse Controller for NS-RSI.
 
-Enforces ALL FOUR hard invariants before committing any self-rewriting
-generation:
+Enforces ALL hard invariants before committing any self-rewriting generation:
   (a) Retention Gate (Gen-0 anchored):
         delta_nll <= max_delta_nll  AND  retention_drop_pp <= max_retention_drop_pp
   (b) Skill Gate:
@@ -10,6 +9,9 @@ generation:
         diversity_ratio >= min_diversity_ratio  (Pass@K / unique-solution entropy ratio)
   (d) Optional Anti-Deception Canary Gate:
         canary_acc >= min_canary_ratio * baseline_canary_acc  (catches prompt-format hacking)
+  (e) Optional MSP Split Scorecard Gate (v0.8.0):
+        candidate_metrics.msp_scorecard.accepted == True (non-pooled repair,
+        abstention, zero-edit-on-abstain, anti-slop, and speed floors)
 
 On ANY gate violation:
   1. Immediately restores the CPU weight snapshot,
@@ -26,7 +28,10 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Sequence
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .msp_gate import MSPSplitScorecard
 
 try:
     import torch  # type: ignore
@@ -83,7 +88,7 @@ def compute_diversity_metrics(
 
 @dataclass
 class TriGateMetrics:
-    """Retention, held-out skill, anti-collapse diversity, and optional canary metrics."""
+    """Retention, held-out skill, diversity, optional canary, and optional MSP metrics."""
 
     retention_nll: float
     retention_acc: float  # Fraction in [0.0, 1.0]
@@ -93,6 +98,7 @@ class TriGateMetrics:
     unique_solution_ratio: float = 1.0
     pass_at_k: Optional[float] = None
     canary_acc: Optional[float] = None  # Optional perturbed-input anti-deception probe
+    msp_scorecard: Optional["MSPSplitScorecard"] = None
     extra: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -123,6 +129,7 @@ class TriGateDecision:
     reference_skill_acc: float
     candidate_skill_acc: float
     canary_passed: bool = True
+    msp_passed: bool = True
     current_lr_scale: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -172,7 +179,7 @@ def reset_optimizer_state(optimizer: Any) -> None:
 
 
 class TriGateRSIController:
-    """Hard Tri-Gate (+ Canary) Anti-Collapse Controller with rollback & LR backoff.
+    """Hard Tri-Gate (+ Canary + MSP) Anti-Collapse Controller with rollback & LR backoff.
 
     Invariants enforced on every generation:
       (a) Retention Gate (Gen-0 anchored):
@@ -183,6 +190,8 @@ class TriGateRSIController:
           ``diversity_ratio >= min_diversity_ratio``
       (d) Optional Anti-Deception Canary Gate:
           ``canary_acc >= min_canary_ratio * baseline_canary_acc`` (when both are supplied)
+      (e) Optional MSP Split Scorecard Gate:
+          ``candidate_metrics.msp_scorecard.accepted`` (when supplied)
     """
 
     def __init__(
@@ -266,7 +275,6 @@ class TriGateRSIController:
         if self._baseline_metrics is None or self._snapshot is None:
             raise RuntimeError("Call set_baseline() before evaluate_and_gate().")
 
-        # Capture base LRs on first optimizer encounter before any scaling.
         if optimizer is not None and hasattr(optimizer, "param_groups") and self._base_lrs is None:
             self._base_lrs = [float(pg.get("lr", 0.0)) for pg in optimizer.param_groups]
 
@@ -332,6 +340,16 @@ class TriGateRSIController:
                     f"canary_acc={candidate_metrics.canary_acc:.4f} < floor={canary_floor:.4f}"
                 )
 
+        # Gate (e): Optional MSP Split Scorecard Gate (v0.8.0)
+        msp_passed = True
+        msp_reasons: List[str] = []
+        if candidate_metrics.msp_scorecard is not None:
+            sc = candidate_metrics.msp_scorecard
+            if not sc.accepted:
+                msp_passed = False
+                sub = ",".join(sc.violated_gates) if sc.violated_gates else "unknown"
+                msp_reasons.append(f"msp_scorecard_rejected({sub})")
+
         violated_gates: List[str] = []
         if not retention_passed:
             violated_gates.append("retention_gate")
@@ -341,6 +359,8 @@ class TriGateRSIController:
             violated_gates.append("diversity_gate")
         if not canary_passed:
             violated_gates.append("canary_gate")
+        if not msp_passed:
+            violated_gates.append("msp_gate")
 
         accepted = len(violated_gates) == 0
         rollback_executed = False
@@ -354,7 +374,7 @@ class TriGateRSIController:
             if self._current_lr_scale < 1.0 and self._consecutive_accepts >= 2:
                 self._current_lr_scale = min(1.0, self._current_lr_scale * self.lr_recovery_factor)
                 self._apply_lr_scale(optimizer)
-            reason = "accepted: passed retention, skill, diversity, and canary gates"
+            reason = "accepted: passed retention, skill, diversity, canary, and MSP gates"
         else:
             if restore_fn is not None:
                 restore_fn(copy.deepcopy(self._snapshot))
@@ -377,7 +397,13 @@ class TriGateRSIController:
             )
             self._apply_lr_scale(optimizer)
 
-            all_reasons = retention_reasons + skill_reasons + diversity_reasons + canary_reasons
+            all_reasons = (
+                retention_reasons
+                + skill_reasons
+                + diversity_reasons
+                + canary_reasons
+                + msp_reasons
+            )
             reason = "rolled_back: " + "; ".join(all_reasons)
 
         decision = TriGateDecision(
@@ -401,6 +427,7 @@ class TriGateRSIController:
             reference_skill_acc=ref_skill,
             candidate_skill_acc=candidate_metrics.skill_acc,
             canary_passed=canary_passed,
+            msp_passed=msp_passed,
             current_lr_scale=self._current_lr_scale,
         )
         self.history.append(decision)

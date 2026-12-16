@@ -1,7 +1,7 @@
 {
-  "title": "NS-RSI: Null-Space Recursive Self-Improvement Framework and Local Shadow-Adapter Daemon",
+  "title": "NS-RSI v0.8.0: Null-Space Recursive Self-Improvement with SENS Dual-Branch Self-Evolution & MSP Cold-Replay Gating",
   "upload_type": "software",
-  "description": "Open-source model-level recursive self-improvement (RSI) framework and consumer-GPU local daemon for dense and sparse MoE LLMs with online Frequent-Directions null-space zero-forgetting projection, dual-buffer Shadow-Adapter hot-swapping, power-outage-safe SHA-256 delta checkpoints, SimPO contrastive failure rollback, and pure-Python GGUF v3 LoRA export for llama.cpp and Ollama.",
+  "description": "Open-source model-level recursive self-improvement (RSI) framework for dense, sparse MoE, and consumer-GPU local LLMs featuring Frequent-Directions null-space zero-forgetting projection, SENS dual-branch support-aware KL synthesis and disjoint Pool-B outcome-advantage re-selection (arXiv:2612.20551), MSP 4-fold group-CV escalation and two-stage source-only cold-replay verification (arXiv:2612.20369), OASIS/DCE/SRCL/VOPD self-distillation, SLR-Merge activation-space Gram LoRA merging, Soft-MTP drafter alignment, MoE-Sieve hot-expert profiling, R^3-LoRA rank-1 budgeting, and pure-Python GGUF v3 LoRA export.",
   "creators": [
     {
       "name": "Bendkule, Shlok",
@@ -18,6 +18,10 @@
     "gguf",
     "ollama",
     "llama-cpp",
-    "mixture-of-experts"
+    "mixture-of-experts",
+    "needs-driven-synthesis",
+    "model-space-programming",
+    "cold-replay",
+    "slr-merge"
   ]
 }

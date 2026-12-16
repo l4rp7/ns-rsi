@@ -4,6 +4,19 @@
 
 > **Author:** [Shlok Bendkule](https://l4rp7.github.io/) · [ORCID `0009-0004-8376-4387`](https://orcid.org/0009-0004-8376-4387) · [Figshare Preprint DOI](https://doi.org/10.6084/m9.figshare.35308015)
 
+## What's New in `v0.8.0` ("SENS Dual-Branch Self-Evolution & MSP Cold-Replay Gating")
+
+Adds two pure-NumPy, zero-external-dependency frontier engines directly integrating late-2026 self-evolution and zero-gradient verification research into `ns-rsi`:
+
+- **SENS Dual-Branch Needs-Driven Self-Evolution (`ns_rsi/sens_loop.py`, `arXiv:2612.20551`):**
+  - **Support-Aware Conditional Divergence (`compute_support_aware_divergence`):** Float64-exact top-$K$ union KL weighted by teacher mass inside the student support ($\omega_t$) with length normalization and truncation damping (Eqs. 1–3).
+  - **Skeleton-Deduplicated Pool A + Strictly Disjoint Pool B (`select_pool_a_opd`, `select_pool_b_rl`, `SENSDualBranchController`):** Isolates sparse branching-token failures after OPD collapses mean token KL to `~4e-4` via $w_k(q) = A(q; S_{k+1}, T_k) \cdot [\hat{p}_{T_k}(q) - \hat{p}_{S_{k+1}}(q)]_+$ (Eq. 4) with zero skeleton overlap across rounds.
+  - **e-Geodesic Directionality Diagnostics (`compute_e_geodesic_projection`):** Verifies that OPD tracks each round's 1D $(S_k, T_k)$ geodesic while each new RL round turns into genuinely new orthogonal directions rather than oscillating.
+- **MSP Cold-Replay & 4-Fold Group-CV Gate (`ns_rsi/msp_gate.py`, `arXiv:2612.20369`):**
+  - **4-Fold Scaffold/Domain Group-CV Escalation (`build_group_cv_folds`, `evaluate_group_cv_gate`):** Catches in-sample calibration probe overfitting (`1.000` in-sample vs chance OOF) and automatically unlocks GGUF-native structural edits (`architecture_native`) when weight capacity saturates.
+  - **4-Way Split Scorecard (`evaluate_msp_split_scorecard`):** Never pools repair and abstention into a single scalar (blocking Always-Refuse dummies), enforcing deterministic per-query abstention with zero weight edits alongside retention, anti-slop, and consumer inference speed gates.
+  - **Hook-Safe Structural Diff Auditor & Two-Stage Cold Replay (`audit_structural_diff`, `ColdReplayVerifier`):** Strips framework-injected lazy hooks (Hugging Face `_hf_hook`, Unsloth, PyTorch hooks), flags hidden non-registered fitted state, and replays serialized calibration-built artifacts cold onto a fresh base model with zero-gradient verification.
+
 ## What's New in `v0.7.1` ("Frontier Consumer-GPU Self-Distillation, SLR-Merge & MTP Alignment")
 
 Five verified 2026 research engines engineered specifically for **single/dual consumer GPUs (8–24 GB VRAM)** and **standalone drop-in GGUF + universal `.lora.gguf`** workflows (`llama.cpp`, Ollama, LM Studio):

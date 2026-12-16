@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 message: "If you use NS-RSI in your research or code, please cite it as below."
-title: "NS-RSI: Null-Space Recursive Self-Improvement, Weight Space Programming, Self-Distillation & SLR-Merge for Dense and Sparse MoE LLMs"
+title: "NS-RSI: Null-Space Recursive Self-Improvement, SENS Dual-Branch Self-Evolution, MSP Cold-Replay Gating & SLR-Merge for Dense and Sparse MoE LLMs"
 type: software
-version: "0.7.1"
-date-released: "2026-12-14"
+version: "0.8.0"
+date-released: "2026-12-15"
 license: MIT
 doi: "10.6084/m9.figshare.35308015"
 identifiers:
@@ -26,6 +26,8 @@ keywords:
   - weight-space-programming
   - null-space-projection
   - on-policy-self-distillation
+  - needs-driven-synthesis
+  - model-space-programming
   - slr-merge
   - soft-mtp
   - moe-sieve
